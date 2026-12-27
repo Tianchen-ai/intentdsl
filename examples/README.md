@@ -12,6 +12,8 @@ python examples/first_kernel.py
 python examples/weighted_loss.py --target mojo --weighted --emit run/weighted
 ```
 
+The [RMSNorm example](demo/rmsnorm_demo.py) writes five programs with `--emit build/rmsnorm`. Add `--run mojo` to check every element on a host with Mojo. You can also select `triton`, `cutile`, `rvv` or `bangc` on an appropriate device.
+
 | Read | Try changing |
 | --- | --- |
 | [Row Softmax](first_kernel.py) | Trace FP16 input, FP32 reduction and the final cast. |

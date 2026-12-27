@@ -12,6 +12,8 @@ python examples/first_kernel.py
 python examples/weighted_loss.py --target mojo --weighted --emit run/weighted
 ```
 
+[RMSNorm 完整示例](demo/rmsnorm_demo.py)使用 `--emit build/rmsnorm` 写出五种目标源码。加上 `--run mojo` 可在有 Mojo 的机器上逐元素验数。也可选择 `triton`、`cutile`、`rvv` 或 `bangc` 并配置对应的运行环境。
+
 | 阅读入口 | 可尝试的变化 |
 | --- | --- |
 | [逐行 Softmax](first_kernel.py) | 查看 FP16 输入、FP32 归约和结果转换。 |

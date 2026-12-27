@@ -1,0 +1,33 @@
+name: Check IntentDSL examples
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  examples:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install the compiler and language reference
+        run: python -m pip install --only-binary=intentdsl "intentdsl[manual]==3.0.1"
+      - name: Check the authoring tools
+        run: |
+          intentdsl layout > /dev/null
+          python agent/check_manual.py
+          python examples/check_summary.py
+          python examples/inspect_algorithm.py --output gram.mlir
+      - name: Generate source on a CPU host
+        run: |
+          python examples/demo/rmsnorm_demo.py --emit build/rmsnorm
+          python examples/trace_fold.py --emit build/attention
+          test -s build/attention/rvv/interval_mass/kernel.c
+          test -s build/attention/cutile/attention_statistics/kernel.py

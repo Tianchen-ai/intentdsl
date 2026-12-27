@@ -1,10 +1,12 @@
 # IntentDSL
 
-**English** · [简体中文](README.zh-CN.md)　·　[Handbook](https://tianchen-ai.github.io/intentdsl/)　·　[Examples](examples/README.md)　·　[PyPI](https://pypi.org/project/intentdsl/)　·　[IntentBench](https://github.com/Tianchen-ai/intentbench)
+**English** · [简体中文](README.zh-CN.md)　·　[Wiki](https://tianchen-ai.github.io/intentdsl/wiki/)　·　[Examples](examples/README.md)　·　[PyPI](https://pypi.org/project/intentdsl/)　·　[IntentBench](https://github.com/Tianchen-ai/intentbench)
 
 Write a tensor algorithm once. Inspect the MLIR and the source that runs on your device. **IntentDSL** compiles typed Python programs to Triton, cuTile, Mojo, RVV C and BANG C.
 
 ![IntentDSL](docs/assets/overview.png)
+
+[Overview PDF](docs/assets/overview.pdf) · [Installation and first run](docs/start.md) · [Inside the compiler](docs/compiler.md) · [Performance](docs/results.md) · [Coding assistants and MCP](agent/README.md)
 
 ## Quick start
 
@@ -70,6 +72,57 @@ python examples/trace_fold.py --emit build/attention
 
 [Language and state](docs/language.md) · [Trace the compiler](examples/trace_fold.py) · [Check on hardware](docs/trace_attention.py)
 
+### Run one example end to end
+
+Run these from a checkout. The first command needs only the compiler. The second uses a local Mojo toolchain and compares every element with an FP64 calculation.
+
+```sh
+python examples/demo/rmsnorm_demo.py --emit build/rmsnorm
+python examples/demo/rmsnorm_demo.py --run mojo
+```
+
+[Read RMSNorm](examples/demo/rmsnorm_demo.py) · [A minimal CUDA kernel](examples/first_kernel.py) · [A weighted loss with tail tiles](examples/weighted_loss.py)
+
+## How the compiler organizes work
+
+A causal attention row carries state across key panels. A GPU program owns a group of query rows. On a CPU these groups become tasks. A local-memory accelerator also needs a schedule for bringing each panel on chip.
+
+![One attention algorithm organized for GPU, CPU and explicit local memory](docs/assets/execution.png)
+
+[Execution models PDF](docs/assets/execution.pdf) · [Follow the compiler](docs/compiler.md) · [Source map](docs/build-map.md)
+
+```mermaid
+flowchart TD
+    P["Python · @I.kernel / @I.program"] --> K["Typed KIR · shapes, state, effects"]
+    K --> S["Shared analysis · domains, reductions, products"]
+    S --> B["Block IR · owners and traversal"]
+    S --> C["CPU IR · tasks and panels"]
+    B --> T["Triton"]
+    B --> U["cuTile"]
+    B --> D["DSA IR · explicit memory and transfers"]
+    D --> M["BANG C"]
+    C --> J["Mojo"]
+    C --> V["RVV C"]
+    classDef core fill:#E9EFF4,stroke:#55728A,color:#142635
+    classDef impl fill:#E0F0EE,stroke:#4A827F,color:#13332E
+    class P,K,S,B,C,D core
+    class T,U,J,V,M impl
+```
+
+## Complete operators on five targets
+
+The first figure shows eight representative GPU workloads and the geometric mean over all 44 handwritten Triton references. Gray marks the reference at 1. Blue and red show the generated Triton and cuTile programs. Speedup is reference latency divided by generated latency.
+
+![GPU results across two cards with handwritten Triton references](docs/assets/gpu.png)
+
+[Figure PDF](docs/assets/eval-gpu-triton-reference.pdf) · [32 handwritten cuTile references](docs/assets/eval-gpu-cutile-reference.pdf) · [304 individual comparisons](docs/assets/gpu-cases.csv)
+
+The Xeon panels separate native Mojo and Modular/MAX references from PyTorch. The bottom row compares with GGML on K1 and library implementations on MLU370. Each reference group has its own denominator.
+
+![Native and eager CPU results, GGML on K1 and MLU370 libraries](docs/assets/processors.png)
+
+[Results and measurement details](docs/results.md) · [Separate operator suite for five targets](https://github.com/Tianchen-ai/intentbench/tree/main/results/operators)
+
 ## What transfers across hardware?
 
 Each panel pairs the same five operators with PyTorch on two input sizes. Solid bars use regular shapes, hatched bars include tails. GM is the geometric mean of all ten reference/generated time ratios on the indicated device and target.
@@ -78,4 +131,10 @@ Each panel pairs the same five operators with PyTorch on two input sizes. Solid 
 
 Filter and Image use one- and two-dimensional windows. Gram, Cross and Energy compute a Gram residual, a cross-product residual and the squared length of each projected row. The regular and tail cases use the same algorithm definitions.
 
-[Input shapes and measurements](docs/assets/windows.csv) · [Group data](docs/assets/transfer.csv) · [Triton-source kernels](docs/assets/gpu.png) · [Source map](docs/build-map.md) · [Apache 2.0](LICENSE) · [Acknowledgements](NOTICE)
+[Figure PDF](docs/assets/window-products.pdf) · [Input shapes and measurements](docs/assets/windows.csv) · [Group data](docs/assets/transfer.csv) · [Triton-source kernels](docs/assets/gpu.png) · [Source map](docs/build-map.md) · [Apache 2.0](LICENSE) · [Acknowledgements](NOTICE)
+
+## Coding assistants and development
+
+Install the language reference with `python -m pip install 'intentdsl[manual]'`. Run `python agent/check_manual.py` for a local client that connects to all six read-only tools. It checks a window and contraction before running any kernel.
+
+[MCP setup](agent/README.md) · [Contributing and tests](CONTRIBUTING.md) · [Release notes](CHANGELOG.md)

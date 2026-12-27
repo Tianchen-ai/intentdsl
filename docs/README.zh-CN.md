@@ -4,6 +4,8 @@
 
 本手册从 Python 定义出发，跟踪一个算法如何生成目标程序。示例使用已安装的包，`docs/` 和 `examples/` 下的脚本在仓库根目录执行。
 
+[安装与第一次运行](start.zh-CN.md) · [语言和组合律](language.zh-CN.md) · [编译流程与目标条件](compiler.zh-CN.md) · [实验结果导读](results.zh-CN.md) · [MCP](../agent/README.zh-CN.md) · [开发指南](../CONTRIBUTING.zh-CN.md)
+
 ## 01  安装与检查
 
 ```sh

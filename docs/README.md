@@ -4,6 +4,8 @@
 
 This guide follows one algorithm from its Python definition to emitted source. The examples use the installed package. Scripts under `docs/` and `examples/` run from the repository root.
 
+[Installation and first run](start.md) · [Language and laws](language.md) · [Compilation and target constraints](compiler.md) · [Reading the results](results.md) · [MCP](../agent/README.md) · [Development](../CONTRIBUTING.md)
+
 ## 01  Install and inspect
 
 ```sh

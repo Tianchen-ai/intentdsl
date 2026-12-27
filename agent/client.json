@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "intentdsl": {
+      "command": "intentdsl-manual",
+      "args": []
+    }
+  }
+}

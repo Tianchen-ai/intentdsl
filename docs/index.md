@@ -1,6 +1,7 @@
 ---
 layout: default
-title: IntentDSL handbook
+title: IntentDSL Handbook
+lang: en
 permalink: /
 ---
 {% capture manual %}{% include_relative README.md %}{% endcapture %}
