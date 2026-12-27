@@ -1,0 +1,46 @@
+[build-system]
+requires = ["scikit-build-core>=0.11"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "intentdsl"
+dynamic = ["version"]
+description = "A multi-target MLIR compiler for typed tensor programs"
+readme = "PYPI.md"
+keywords = ["compiler", "mlir", "gpu", "triton", "tensor", "kernels"]
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = ["numpy>=1.24"]
+
+[project.urls]
+Homepage = "https://github.com/Tianchen-ai/intentdsl"
+Documentation = "https://github.com/Tianchen-ai/intentdsl/tree/main/docs"
+Repository = "https://github.com/Tianchen-ai/intentdsl"
+Issues = "https://github.com/Tianchen-ai/intentdsl/issues"
+
+[project.optional-dependencies]
+cuda = ["torch", "triton>=3.0"]
+cutile = ["cuda-tile"]
+manual = ["mcp>=1.24,<2"]
+test = ["pytest>=7"]
+
+[project.scripts]
+intentdsl = "intentdsl.cli:main"
+intent-opt = "intentdsl.cli:compile_main"
+intentdsl-manual = "intentdsl.manual:main"
+
+[tool.scikit-build]
+cmake.version = ">=3.22"
+sdist.include = ["examples/**", "python/**", "levels/**", "exits/**", "include/**", "lib/**", "cmake/**", "CMakeLists.txt", "NOTICE", "LICENSE", "PYPI.md"]
+sdist.exclude = ["site/**", "images/**", "docs/*.pdf", ".github/**", "dist/**", "build/**"]
+wheel.packages = ["python/intentdsl", "examples"]
+wheel.py-api = "py3"
+
+[tool.scikit-build.metadata.version]
+provider = "scikit_build_core.metadata.regex"
+input = "python/intentdsl/_version.py"
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
+markers = ["autotune: exercise runtime row selection"]

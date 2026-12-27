@@ -1,0 +1,167 @@
+// IEEE comparison and bit-preserving selection of private vector lanes.
+__mlu_func__ bool eval_cmpf_scalar_ieee(float a, float b, int pred_code) {
+  switch (pred_code) {
+  case 1:
+    return a == b;
+  case 2:
+    return a > b;
+  case 3:
+    return a >= b;
+  case 4:
+    return a < b;
+  case 5:
+    return a <= b;
+  case 6:
+    return !isnan(a) && !isnan(b) && a != b;
+  default:
+    return a != b;
+  }
+}
+
+// On one sign half of binary32, magnitude bits are monotonically
+// ordered. Test membership in [start, start + span) with an unsigned
+// difference, so zero, subnormal and padded lanes need no scalar repair.
+__mlu_func__ void ordered_bit_interval(int *out, const int *bits,
+                                      unsigned start, unsigned span, int lanes) {
+  if (start) {
+    __bang_sub_scalar(out, bits, (int)start, lanes);
+    bits = out;
+  }
+  __bang_lt_scalar((unsigned *)out, (const unsigned *)bits, span, lanes);
+}
+
+__mlu_func__ void vec_cmpf_mask_vs(int *mask_out, int *scratch,
+                                   const float *lhs, float rhs, int lanes,
+                                   int pred_code) {
+  if (lanes % 64 != 0) {
+    __sync_compute();
+    for (int i = 0; i < lanes; ++i)
+      mask_out[i] = eval_cmpf_scalar_ieee(lhs[i], rhs, pred_code) ? -1 : 0;
+    __sync();
+    return;
+  }
+
+  const int *bits = (const int *)lhs;
+  union { float f; unsigned u; } r;
+  r.f = rhs;
+  const unsigned sign = 0x80000000u, inf = 0x7f800000u;
+  unsigned mag = r.u & (sign - 1);
+  unsigned side = r.u & sign;
+  if (mag > inf) {
+    // Only the unordered inequality is true for a NaN bound.
+    __bang_write_value(mask_out, lanes, (int)(pred_code == 7 ? -1 : 0));
+    return;
+  }
+  if (pred_code == 1 || pred_code == 6 || pred_code == 7) {
+    if (pred_code == 6) {
+      __bang_band_scalar(scratch, bits, 0x7fffffff, lanes);
+      __bang_lt_scalar(scratch, scratch, (int)(inf + 1), lanes);
+    }
+    if (mag == 0) {
+      __bang_band_scalar(mask_out, bits, 0x7fffffff, lanes);
+      __bang_eq_scalar(mask_out, mask_out, 0, lanes);
+    } else {
+      __bang_eq_scalar(mask_out, bits, (int)r.u, lanes);
+    }
+    if (pred_code != 1)
+      __bang_bxor_scalar(mask_out, mask_out, 1, lanes);
+    if (pred_code == 6)
+      __bang_band(mask_out, mask_out, scratch, lanes);
+  } else {
+    bool greater = pred_code == 2 || pred_code == 3;
+    bool inclusive = pred_code == 3 || pred_code == 5;
+    // For either zero encoding, compare toward the queried infinity.
+    if (!mag) side = greater ? 0 : sign;
+    if (greater == (side == 0)) {
+      // Values on this sign half from the threshold through infinity.
+      // Include the opposite zero only for a non-strict comparison.
+      if (!mag && inclusive)
+        __bang_eq_scalar(scratch, bits, (int)(side ^ sign), lanes);
+      unsigned first = mag + (inclusive ? 0u : 1u);
+      ordered_bit_interval(mask_out, bits, side + first, inf + 1 - first, lanes);
+      if (!mag && inclusive)
+        __bang_bor(mask_out, mask_out, scratch, lanes);
+    } else {
+      // All non-NaN values of the other sign, plus the portion between
+      // zero and the bound on this sign half.
+      ordered_bit_interval(scratch, bits, side ^ sign, inf + 1, lanes);
+      ordered_bit_interval(mask_out, bits, side, mag + (inclusive ? 1u : 0u), lanes);
+      __bang_bor(mask_out, mask_out, scratch, lanes);
+    }
+  }
+  __bang_mul_scalar(mask_out, mask_out, -1, lanes);
+}
+
+__mlu_func__ void vec_cmpf_mask_vv(int *mask_out, int *scratch,
+                                   const float *lhs, const float *rhs,
+                                   int lanes, int pred_code) {
+  if (lanes % 64 != 0) {
+    __sync_compute();
+    for (int i = 0; i < lanes; ++i)
+      mask_out[i] = eval_cmpf_scalar_ieee(lhs[i], rhs[i], pred_code) ? -1 : 0;
+    __sync();
+    return;
+  }
+  // Native FP32 ordered comparisons return numeric zero or one. Encode
+  // ordered inequality as (a < b) | (a > b), and unordered as !(a == b).
+  float *flag = (float *)mask_out;
+  switch (pred_code) {
+  case 2: __bang_gt(flag, lhs, rhs, lanes); break;
+  case 3: __bang_ge(flag, lhs, rhs, lanes); break;
+  case 4: __bang_lt(flag, lhs, rhs, lanes); break;
+  case 5: __bang_le(flag, lhs, rhs, lanes); break;
+  case 6:
+    __bang_lt((float *)scratch, lhs, rhs, lanes);
+    __bang_gt(flag, lhs, rhs, lanes);
+    __bang_bor(mask_out, scratch, mask_out, lanes);
+    break;
+  default: __bang_eq(flag, lhs, rhs, lanes); break;
+  }
+  __bang_eq_scalar(mask_out, mask_out, pred_code == 7 ? 0 : 0x3f800000, lanes);
+  __bang_mul_scalar(mask_out, mask_out, -1, lanes);
+}
+
+__mlu_func__ void vec_bitselect_vv(float *dst, int *scratch, const int *mask,
+                                   const float *t_val, const float *f_val,
+                                   int lanes) {
+  // Only publish after consuming both arms. Either vector may alias dst.
+  __bang_bxor(scratch, (const int *)t_val, (const int *)f_val, lanes);
+  __bang_band(scratch, scratch, mask, lanes);
+  __bang_bxor((int *)dst, (const int *)f_val, scratch, lanes);
+}
+
+__mlu_func__ void vec_bitselect_vs(float *dst, int *scratch, const int *mask,
+                                   const float *t_val, float f_scalar,
+                                   int lanes) {
+  union {
+    float f;
+    int i;
+  } fu;
+  fu.f = f_scalar;
+  if (fu.i == 0) {
+    __bang_band((int *)dst, (const int *)t_val, mask, lanes);
+    return;
+  }
+  __bang_band(scratch, (const int *)t_val, mask, lanes);
+  __bang_bnot((int *)dst, mask, lanes);
+  __bang_band_scalar((int *)dst, (const int *)dst, fu.i, lanes);
+  __bang_bor((int *)dst, (const int *)dst, scratch, lanes);
+}
+
+__mlu_func__ void vec_bitselect_sv(float *dst, int *scratch, const int *mask,
+                                   float t_scalar, const float *f_val,
+                                   int lanes) {
+  union {
+    float f;
+    int i;
+  } tu;
+  tu.f = t_scalar;
+  if (tu.i == 0) {
+    __bang_bnot(scratch, mask, lanes);
+    __bang_band((int *)dst, (const int *)f_val, scratch, lanes);
+    return;
+  }
+  __bang_bxor_scalar(scratch, (const int *)f_val, tu.i, lanes);
+  __bang_band(scratch, scratch, mask, lanes);
+  __bang_bxor((int *)dst, (const int *)f_val, scratch, lanes);
+}

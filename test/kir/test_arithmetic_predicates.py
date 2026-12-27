@@ -1,0 +1,281 @@
+"""Compile exact MLIR integer and IEEE comparisons through real exit pipelines."""
+
+import ctypes
+
+import numpy as np
+import pytest
+from rvv_support import require_rvv
+import intentdsl as I
+from test_elementwise_lowering import compiler, emitted_package, target_options
+from test_panel_execution import launch_gpu, owner_function
+
+
+@I.kernel
+def round_even_bits(x: I.In[I.f32, ("N",)], out: I.Out[I.i32, ("N",)]):
+    out[:] = I.bitcast(I.rint(x[:]), I.i32)
+
+
+def test_rvv_binary32_round_even_bits():
+    torch = pytest.importorskip("torch")
+    require_rvv()
+    from test_structured_ops_e2e import native
+
+    x = torch.tensor([-float("inf"), -2.5, -1.5, -0.5, -0.0, 0.0, 0.5,
+                      1.5, 2.5, 8388607.5, 8388608, float("inf"), float("nan")])
+    out = torch.empty_like(x, dtype=torch.int32)
+    package = native(round_even_bits, "rvv", [x, out])
+    assert "double " not in package["source"]
+    assert torch.equal(out, x.round().view(torch.int32))
+
+
+@I.kernel
+def float_compare(a: I.In[I.f32, ("N",)], b: I.In[I.f32, ("N",)], out: I.Out[I.i32, ("N",)],
+                  code: I.Constexpr[I.index], unordered: I.Constexpr[I.bool]):
+    x = a[:]
+    y = b[:]
+    nan = I.isnan(x) | I.isnan(y)
+    if code == 0:
+        p = x == y
+    elif code == 1:
+        p = x != y
+    elif code == 2:
+        p = x < y
+    elif code == 3:
+        p = x <= y
+    elif code == 4:
+        p = x > y
+    elif code == 5:
+        p = x >= y
+    elif code == 6:
+        p = ~nan
+    elif code == 7:
+        p = nan
+    elif code == 8:
+        p = nan | ~nan
+    else:
+        p = nan & ~nan
+    if code < 6:
+        if unordered:
+            p = nan | p
+        else:
+            p = ~nan & p
+    out[:] = I.cast(p, I.i32)
+
+
+@I.kernel
+def integer_op(a: I.In[I.i32, ("N",)], b: I.In[I.i32, ("N",)], out: I.Out[I.i32, ("N",)],
+               code: I.Constexpr[I.index]):
+    x = a[:]
+    y = b[:]
+    u = I.bitcast(x, I.u32)
+    v = I.bitcast(y, I.u32)
+    if code == 0:
+        z = (x - x % y) // y
+    elif code == 1:
+        z = x % y
+    elif code == 2:
+        z = x // y
+    elif code == 3:
+        z = I.ceildiv(x, y)
+    elif code == 4:
+        z = I.bitcast(u // v, I.i32)
+    elif code == 5:
+        z = I.bitcast(u % v, I.i32)
+    elif code == 6:
+        z = I.bitcast(u >> v, I.i32)
+    elif code == 7:
+        z = I.cast(I.cast(x, I.u8), I.i32)
+    elif code == 8:
+        z = I.cast(I.cast(x,I.u8) >= I.cast(y,I.u8), I.i32)
+    elif code == 9:
+        z = I.cast(I.cast(x,I.u8) >> I.cast(y,I.u8), I.i32)
+    elif code == 10:
+        z = I.cast(u < v, I.i32)
+    elif code == 11:
+        z = I.cast(u <= v, I.i32)
+    elif code == 12:
+        z = I.cast(u > v, I.i32)
+    elif code == 13:
+        z = I.cast(u >= v, I.i32)
+    elif code == 14:
+        z = I.floor_mod(x, y)
+    else:
+        z = I.bitcast(I.floor_mod(u, v), I.i32)
+    out[:] = z
+
+
+@pytest.mark.parametrize("stage", ["kir@imported", "kir@canonical"])
+def test_kir_requires_structured_signature(stage):
+    source = I.canonical_ir(integer_op, code=1)
+    assert b"kir.structured" in source
+    cc = compiler()
+    assert b"kir.structured" in cc.compile(source, exit="rvv", through=stage, text=True)
+    with pytest.raises(ValueError, match="expected canonical structured KIR"):
+        cc.compile(source.replace(b"kir.structured, ", b"", 1), exit="rvv", through=stage)
+
+
+def arith_ir(op):
+    if op.startswith("cmpf."):
+        pred = op[5:]
+        if pred in ("ord","uno","true","false"):
+            code = 6 + ("ord","uno","true","false").index(pred)
+        else:
+            code = ("eq","ne","lt","le","gt","ge").index(pred[1:])
+        return I.canonical_ir(float_compare,code=code,unordered=pred.startswith("u"))
+    return I.canonical_ir(integer_op,code=OPERATIONS.index(op))
+
+
+OPERATIONS = (
+    "divsi",
+    "remsi",
+    "floordivsi",
+    "ceildivsi",
+    "divui",
+    "remui",
+    "shrui",
+    "extui",
+    "u8.uge",
+    "u8.shrui",
+    *("cmpi." + p for p in ("ult", "ule", "ugt", "uge")),
+    "floor_mod",
+    "floor_mod_unsigned",
+    *(
+        "cmpf." + p
+        for p in (
+            "oeq",
+            "one",
+            "olt",
+            "ole",
+            "ogt",
+            "oge",
+            "ord",
+            "ueq",
+            "une",
+            "ult",
+            "ule",
+            "ugt",
+            "uge",
+            "uno",
+            "true",
+            "false",
+        )
+    ),
+)
+
+
+def cases(op):
+    if op.startswith("cmpf."):
+        values = np.array([np.nan, np.inf, -np.inf, 0, -0.0, 1, -1], dtype="f")
+        a, b = np.repeat(values, len(values)), np.tile(values, len(values))
+        unordered = np.isnan(a) | np.isnan(b)
+        p = op[5:]
+        special = {
+            "ord": ~unordered,
+            "uno": unordered,
+            "true": np.ones_like(unordered),
+            "false": np.zeros_like(unordered),
+        }
+        if p in special:
+            result = special[p]
+        else:
+            cmp = dict(
+                eq=np.equal,
+                ne=np.not_equal,
+                lt=np.less,
+                le=np.less_equal,
+                gt=np.greater,
+                ge=np.greater_equal,
+            )[p[1:]](a, b)
+            result = (unordered | cmp) if p[0] == "u" else (~unordered & cmp)
+        return a, b, result.astype("i")
+    a = np.array([-7, -7, 7, 7, -8, 8, 128, 255, -2147483648, 2147483647, 0], dtype="i")
+    b = np.array([3, -3, 3, -3, 4, -4, 2, 255, 3, -1, 1], dtype="i")
+    u, v = a.view("I"), b.view("I")
+    if op == "u8.uge":
+        result = (u & 255) >= (v & 255)
+    elif op == "u8.shrui":
+        b = b & 7
+        result = (u & 255) >> b.view("I")
+    elif op == "shrui":
+        b = b & 31
+        result = u >> b.view("I")
+    elif op in ("extui", "divui", "remui", "floor_mod_unsigned"):
+        result = {"extui": u & 255, "divui": u // v, "remui": u % v, "floor_mod_unsigned": u % v}[op]
+    elif op.startswith("cmpi."):
+        result = dict(ult=np.less, ule=np.less_equal, ugt=np.greater, uge=np.greater_equal)[op[5:]](
+            u, v
+        )
+    else:
+        q = np.trunc(a.astype("d") / b).astype("i")
+        result = {
+            "divsi": q,
+            "remsi": a - q * b,
+            "floor_mod": np.remainder(a, b),
+            "floordivsi": a // b,
+            "ceildivsi": -((-a.astype("q")) // b),
+        }[op]
+    return a, b, result.astype("i")
+
+
+def compiled(exit_name, op, size):
+    opts = target_options(exit_name)
+    opts["arguments"] = [dict(shape=[size], strides=[1])] * 3
+    return emitted_package(arith_ir(op), exit_name, opts)
+
+
+@pytest.mark.parametrize("exit_name", ("triton", "cutile", "mojo", "rvv", "bangc"))
+@pytest.mark.parametrize("op", OPERATIONS)
+def test_exact_callable(exit_name, op):
+    package = compiled(exit_name, op, len(cases(op)[0]))
+    assert package["source"]
+
+
+@pytest.mark.parametrize("op", OPERATIONS)
+def test_bangc_exact_native(op):
+    import os
+    from pathlib import Path
+
+    if not (Path(os.environ.get("NEUWARE_HOME", "/usr/local/neuware")) / "bin/cncc").exists():
+        pytest.skip("requires CNCC and MLU")
+    from bangc_device import run
+
+    a, b, expected = cases(op)
+    out = np.full_like(expected, -99)
+    run(compiled("bangc", op, len(a)), [a, b, out])
+    np.testing.assert_array_equal(out, expected)
+
+
+@pytest.mark.parametrize("op", OPERATIONS)
+def test_rvv_exact_native(op):
+    require_rvv()
+    a, b, expected = cases(op)
+    package = compiled("rvv", op, len(a))
+    kernel = owner_function("rvv", package)
+    kernel.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_size_t] * 2
+    out = np.empty_like(expected)
+    kernel(a.ctypes.data, b.ctypes.data, out.ctypes.data, 0, len(a))
+    np.testing.assert_array_equal(out, expected)
+
+
+@pytest.mark.parametrize("op", OPERATIONS)
+@pytest.mark.parametrize("backend", ("triton", "cutile", "mojo"))
+def test_exact_native(backend, op):
+    a, b, expected = cases(op)
+    package = compiled(backend, op, len(a))
+    if backend == "mojo":
+        fn = owner_function("mojo", package)
+        fn.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 2
+        out = np.empty_like(expected)
+        fn(a.ctypes.data, b.ctypes.data, out.ctypes.data, 0, len(a))
+    else:
+        torch = pytest.importorskip("torch")
+        if not torch.cuda.is_available():
+            pytest.skip("requires CUDA")
+        if backend == "cutile":
+            pytest.importorskip("cuda.tile")
+        else:
+            pytest.importorskip("triton")
+        args = [torch.from_numpy(v).cuda() for v in (a, b, np.empty_like(expected))]
+        launch_gpu(backend, package, args)
+        out = args[2].cpu().numpy()
+    np.testing.assert_array_equal(out, expected)

@@ -1,0 +1,269 @@
+{
+  "version": "4",
+  "facts": {
+    "read_1_private_bw": {
+      "value": 24.140351098261885,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/read_1_private_bw",
+        "error": "range [15.1704, 35.3103], n=8"
+      }
+    },
+    "write_1_private_bw": {
+      "value": 28.054793411715927,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/write_1_private_bw",
+        "error": "range [15.1704, 29.6812], n=8"
+      }
+    },
+    "read_16_private_bw": {
+      "value": 1.5422799642776281,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/read_16_private_bw",
+        "error": "range [1.06667, 1.85507], n=8"
+      }
+    },
+    "write_16_private_bw": {
+      "value": 1.4871794919806836,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/write_16_private_bw",
+        "error": "range [1.12281, 2.09836], n=8"
+      }
+    },
+    "read_1_mid_bw": {
+      "value": 465.0048176000947,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/read_1_mid_bw",
+        "error": "range [235.741, 520.127], n=8"
+      }
+    },
+    "write_1_mid_bw": {
+      "value": 455.4625323657003,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/write_1_mid_bw",
+        "error": "range [191.626, 489.075], n=8"
+      }
+    },
+    "read_16_mid_bw": {
+      "value": 30.143722431828735,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/read_16_mid_bw",
+        "error": "range [25.9241, 33.5738], n=8"
+      }
+    },
+    "write_16_mid_bw": {
+      "value": 28.46640827285627,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/write_16_mid_bw",
+        "error": "range [15.876, 32.5079], n=8"
+      }
+    },
+    "read_1_shared_bw": {
+      "value": 2914.1501543815366,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/read_1_shared_bw",
+        "error": "range [2340.57, 3196.88], n=8"
+      }
+    },
+    "write_1_shared_bw": {
+      "value": 1943.513723670335,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/write_1_shared_bw",
+        "error": "range [1515.28, 2383.13], n=8"
+      }
+    },
+    "read_16_shared_bw": {
+      "value": 166.37361340060187,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/read_16_shared_bw",
+        "error": "range [109.96, 215.579], n=8"
+      }
+    },
+    "write_16_shared_bw": {
+      "value": 166.37361340060187,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/write_16_shared_bw",
+        "error": "range [132.129, 227.556], n=8"
+      }
+    },
+    "read_1_dram_bw": {
+      "value": 1701.8885500250713,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/read_1_dram_bw",
+        "error": "range [1694.75, 1703.01], n=8"
+      }
+    },
+    "write_1_dram_bw": {
+      "value": 1700.9833402043841,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/write_1_dram_bw",
+        "error": "range [1696.98, 1705.87], n=8"
+      }
+    },
+    "read_16_dram_bw": {
+      "value": 210.2726565688002,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/read_16_dram_bw",
+        "error": "range [202.623, 211.13], n=8"
+      }
+    },
+    "write_16_dram_bw": {
+      "value": 53.57280313041089,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/write_16_dram_bw",
+        "error": "range [53.1921, 55.6687], n=8"
+      }
+    },
+    "launch": {
+      "value": 2559.9999353289604,
+      "unit": "ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/launch",
+        "error": "range [2080, 4512], n=8"
+      }
+    },
+    "sync": {
+      "value": 5440.5,
+      "unit": "ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/sync",
+        "error": "range [5344, 5600], n=8"
+      }
+    },
+    "read_1": {
+      "value": 1701.8885500250713,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/read_1",
+        "error": "range [1694.75, 1703.01], n=8"
+      }
+    },
+    "read_16": {
+      "value": 210.2726565688002,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/read_16",
+        "error": "range [202.623, 211.13], n=8"
+      }
+    },
+    "write_1": {
+      "value": 1700.9833402043841,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/write_1",
+        "error": "range [1696.98, 1705.87], n=8"
+      }
+    },
+    "write_16": {
+      "value": 53.57280313041089,
+      "unit": "B/ns",
+      "source": {
+        "device": "NVIDIA GeForce RTX 5090 D",
+        "isa": "sm120",
+        "toolchain": "triton 3.7.1 CUDA 13.0",
+        "conditions": "one CUDA stream, 64 KiB, 1 MiB, 8 MiB, 1 GiB footprints, FP32 strides 1/16, graph events, idle stream for host sync; unmanaged clocks; last level cache 100663296 bytes",
+        "benchmark": "intent_bench.calibration/write_16",
+        "error": "range [53.1921, 55.6687], n=8"
+      }
+    }
+  }
+}

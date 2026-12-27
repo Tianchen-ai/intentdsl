@@ -1,0 +1,575 @@
+#include "TileShape.h"
+#include "../capabilities/Target.h"
+#include "intentdsl/levels/algorithm/kir/ir/StorageLayout.h"
+#include "intentdsl/levels/execution/block/ir/Contraction.h"
+#include "intentdsl/levels/execution/block/ir/Owners.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+
+namespace intentdsl::triton_pipeline {
+using namespace mlir;
+using namespace intentdsl::compiler;
+namespace {
+using intentdsl::block::validCollectiveElement;
+using intentdsl::block::validMomentTuple;
+using intentdsl::block::validReducedShape;
+LogicalResult dotSignature(Operation *op) {
+  return intentdsl::itsrc::matrixOperands.verify(op);
+}
+LogicalResult collectiveSignature(Operation *op) {
+  if (!isMemoryEffectFree(op) || op->getNumOperands() != 1 ||
+      op->getNumResults() != 1)
+    return failure();
+  auto input = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+  auto axisAttr = op->getAttrOfType<IntegerAttr>("axis");
+  auto alg = op->getAttrOfType<StringAttr>("algebra");
+  if (!input || !axisAttr || !alg ||
+      !validCollectiveElement(input.getElementType()))
+    return failure();
+  int64_t axis = axisAttr.getInt();
+  if (axis < 0 || axis >= input.getRank() || input.getDimSize(axis) <= 0 ||
+      !llvm::isPowerOf2_64(input.getDimSize(axis)))
+    return failure();
+  return success((alg == "sum" || alg == "min" || alg == "max") &&
+                 validReducedShape(input, axis, op->getResult(0).getType()));
+}
+} // namespace
+void tileContracts(Pipeline &unit) {
+  {
+    ImplementationContract c;
+    c.name = "paired-mma";
+    c.operation = "triton_src.paired_mma";
+    c.symbol = "hg_pair";
+    c.source = ImplementationSource::Runtime;
+    c.resource = "runtime/triton/kernels/paired_mma.py";
+    c.minimum = Reuse::Native;
+    c.operands = "two independent 16-bit matrix pairs and FP32 scale and carry";
+    c.layout = "SM90 square shared panels and register LHS, two alternating RHS buffers";
+    c.accumulator = "two FP32 register panels";
+    c.effects = "CTA-local ordered issue, carry drained before first use";
+    c.numerical = "IEEE FP16 or BF16 input with FP32 accumulation, no reassociation";
+    c.estimator = "exits/triton::matrix-issues";
+    c.costParameters = {"M", "N", "K"};
+    TypedContract typed;
+    typed.shape.minOperands = typed.shape.maxOperands = 6;
+    typed.shape.minResults = typed.shape.maxResults = 2;
+    typed.shape.operandRanks = {2, 2, 2, 2, 2, 2};
+    typed.shape.resultRanks = {2, 2};
+    typed.operandTypes = {ScalarTypeKind::F16, ScalarTypeKind::BF16, ScalarTypeKind::F32};
+    typed.resultTypes = {ScalarTypeKind::F32};
+    typed.effects = EffectMask::None;
+    c.typed = std::move(typed);
+    c.available = [](const TargetProfile &p) -> llvm::Error {
+      if (!p.features.count("paired-warpgroup"))
+        return llvm::createStringError("paired MMA needs explicit warp-group issue support");
+      return llvm::Error::success();
+    };
+    c.verify = [](Operation *op) {
+      auto narrow = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+      if (!narrow || !narrow.hasStaticShape() || narrow.getRank() != 2 ||
+          !(narrow.getElementType().isBF16() || narrow.getElementType().isF16()) ||
+          narrow.getDimSize(0) != narrow.getDimSize(1) ||
+          (narrow.getDimSize(0) != 64 && narrow.getDimSize(0) != 128))
+        return failure();
+      auto wide = narrow.clone(Builder(op->getContext()).getF32Type());
+      return success(llvm::all_of(op->getOperands().take_front(4),
+                                  [&](Value v) { return v.getType() == narrow; }) &&
+                     llvm::all_of(op->getOperands().drop_front(4),
+                                  [&](Value v) { return v.getType() == wide; }) &&
+                     llvm::all_of(op->getResults(), [&](Value v) { return v.getType() == wide; }));
+    };
+    unit.implementations.push_back(std::move(c));
+  }
+  for (auto [op, name, symbol] :
+       {std::tuple{"scan_sum", "inclusive-scan", "tl.cumsum"},
+        {"summary_collect", "moments-collection", "tl.reduce"},
+        {"summary_reduce", "moments-reduction", "tl.reduce"}}) {
+    ImplementationContract c;
+    c.operation = "triton_src." + std::string(op);
+    c.name = name;
+    c.symbol = symbol;
+    c.source = ImplementationSource::Builtin;
+    c.minimum = Reuse::Native;
+    if (c.name == "moments-reduction" || c.name == "moments-collection") {
+      c.source = ImplementationSource::Runtime;
+      c.symbol = "merge_moments";
+      c.resource = "runtime/triton/kernels/moments.py";
+    }
+    c.operands =
+        "typed register fragment in the selected ROWS and WIDTH parameter row";
+    c.layout = "declared logical reduction axis";
+    c.accumulator = "i32 counters or declared floating accumulator";
+    c.effects = "pure within program instance";
+    c.numerical = "declared reduction algebra and author identity";
+    c.estimator = "exits/triton::collective-steps";
+    c.costParameters = {"participants", "width"};
+    TypedContract tc;
+    tc.effects = EffectMask::None;
+    tc.shape.minResults = 1;
+    tc.shape.maxResults = 1;
+    if (StringRef(op) == "summary_collect") {
+      tc.shape.minOperands = tc.shape.maxOperands = 3;
+      tc.shape.operandRanks = {2, 2, 2};
+      tc.operandTypes = {ScalarTypeKind::I32, ScalarTypeKind::F32};
+      tc.resultTypes = {ScalarTypeKind::Any};
+    } else if (StringRef(op) == "summary_reduce") {
+      tc.shape.minOperands = 2;
+      tc.shape.maxOperands = 2;
+      tc.shape.operandRanks = {2, 2};
+      tc.operandTypes = {ScalarTypeKind::F32, ScalarTypeKind::I1};
+      tc.resultTypes = {ScalarTypeKind::Any};
+    } else {
+      tc.shape.minOperands = 1;
+      tc.shape.maxOperands = 1;
+      tc.shape.operandRanks = {2};
+      tc.shape.resultRanks = {2};
+      tc.shape.sameFirstOperandAndResultShape = true;
+      tc.operandTypes = {ScalarTypeKind::I32, ScalarTypeKind::F32};
+      tc.resultTypes = {ScalarTypeKind::I32, ScalarTypeKind::F32};
+    }
+    c.typed = std::move(tc);
+    c.available = [](const TargetProfile &p) -> llvm::Error {
+      if (!p.services.get<intentdsl::block::OwnerMachine>())
+        return llvm::createStringError("missing CUDA execution facts");
+      return llvm::Error::success();
+    };
+    c.verify = [](Operation *o) -> LogicalResult {
+      if (!isMemoryEffectFree(o) || o->getNumResults() != 1)
+        return failure();
+      auto kind = o->getName().stripDialect();
+      if (kind == "summary_collect") {
+        if (o->getNumOperands() != 3) return failure();
+        auto count = dyn_cast<RankedTensorType>(o->getOperand(0).getType());
+        auto mean = dyn_cast<RankedTensorType>(o->getOperand(1).getType());
+        return success(count && mean && count.getRank() == 2 &&
+                       count.getElementType().isInteger(32) && mean.getElementType().isF32() &&
+                       count.getShape() == mean.getShape() && o->getOperand(2).getType() == mean &&
+                       validMomentTuple(o->getResult(0).getType(), count.getShape().take_front(1)));
+      }
+      if (kind == "summary_reduce") {
+        if (o->getNumOperands() != 2)
+          return failure();
+        auto samples = dyn_cast<RankedTensorType>(o->getOperand(0).getType());
+        auto mask = dyn_cast<RankedTensorType>(o->getOperand(1).getType());
+        if (!samples || !mask || samples.getRank() != 2 ||
+            !samples.getElementType().isF32() || !mask.getElementType().isInteger(1) ||
+            samples.getShape() != mask.getShape())
+          return failure();
+        return success(
+            validMomentTuple(o->getResult(0).getType(), samples.getShape().take_front(1)));
+      }
+      if (o->getNumOperands() != 1)
+        return failure();
+      auto input = dyn_cast<RankedTensorType>(o->getOperand(0).getType());
+      if (!input || input.getRank() < 1)
+        return failure();
+      if (kind == "scan_sum") {
+        return success(input.getRank() == 2 &&
+                       o->getResult(0).getType() == input &&
+                       (input.getElementType().isInteger(32) ||
+                        input.getElementType().isF32()));
+      }
+      return failure();
+    };
+    unit.implementations.push_back(std::move(c));
+  }
+  {
+    ImplementationContract c;
+    c.name = "sorted-run-scan";
+    c.operation = "triton_src.tile_run_sum";
+    c.symbol = "combine_sorted_run";
+    c.source = ImplementationSource::Runtime;
+    c.resource = "runtime/triton/kernels/run_sum.py";
+    c.minimum = Reuse::Native;
+    c.operands = "sorted i32 keys and i32 contributions";
+    c.layout = "one-dimensional CTA tile";
+    c.accumulator = "i32";
+    c.effects = "pure within program instance";
+    c.numerical = "modular sum within each equal-key run";
+    c.estimator = "exits/triton::collective-steps";
+    c.costParameters = {"participants", "width"};
+    c.available = [](const TargetProfile &p) -> llvm::Error {
+      if (!p.services.get<intentdsl::block::OwnerMachine>())
+        return llvm::createStringError("missing CUDA execution capabilities");
+      return llvm::Error::success();
+    };
+    TypedContract typed;
+    typed.shape.minOperands = typed.shape.maxOperands = 2;
+    typed.shape.minResults = typed.shape.maxResults = 1;
+    typed.operandTypes = typed.resultTypes = {ScalarTypeKind::I32};
+    c.typed = std::move(typed);
+    c.verify = [](Operation *op) {
+      auto type = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+      auto reverse = op->getAttrOfType<IntegerAttr>("reverse");
+      return success(type && type.getRank() == 1 && type.hasStaticShape() &&
+                     llvm::isPowerOf2_64(type.getDimSize(0)) && reverse &&
+                     (reverse.getInt() == 0 || reverse.getInt() == 1) &&
+                     llvm::all_of(op->getOperandTypes(), [&](Type t) { return t == type; }));
+    };
+    unit.implementations.push_back(std::move(c));
+  }
+  for (bool isDot : {true, false}) {
+    ImplementationContract c;
+    c.name = isDot ? "native-dot" : "row-collective";
+    c.operation = isDot ? "triton_src.tile_dot" : "triton_src.tile_reduce";
+    c.symbol = isDot ? "tl.dot" : "tl.sum/tl.min/tl.max";
+    c.source = ImplementationSource::Builtin;
+    c.minimum = Reuse::Native;
+    c.operands = isDot ? "[M,K] x [K,N] or transposed RHS"
+                       : "tile -> tile with declared reduction axis removed";
+    c.layout = isDot ? "register tiles, contracted axis agrees"
+                     : "row fragment, power-of-two width";
+    c.accumulator = isDot ? "f32, f64 or i32"
+                          : "preserve the input element type, including f64";
+    c.effects = "pure register results";
+    c.numerical = isDot ? "IEEE input precision, declared accumulator"
+                        : "native sum, min or max along the explicit axis";
+    c.estimator = isDot ? "exits/triton::matrix-issues"
+                        : "exits/triton::collective-steps";
+    c.costParameters = isDot ? std::vector<std::string>{"M", "N", "K"}
+                             : std::vector<std::string>{"M", "K"};
+    TypedContract tc;
+    tc.effects = EffectMask::None;
+    tc.shape.minResults = 1;
+    tc.shape.maxResults = 1;
+    if (isDot) {
+      tc = intentdsl::block::matrixTileContract(false);
+    } else {
+      tc = intentdsl::block::collectiveTileContract();
+    }
+    c.typed = std::move(tc);
+    c.available = [](const TargetProfile &p) -> llvm::Error {
+      if (!p.services.get<intentdsl::block::OwnerMachine>())
+        return llvm::createStringError("missing CUDA execution capabilities");
+      return llvm::Error::success();
+    };
+    c.verify = isDot ? dotSignature : collectiveSignature;
+    unit.implementations.push_back(std::move(c));
+  }
+  {
+    ImplementationContract sc;
+    sc.name = "scaled-mma";
+    sc.operation = "triton_src.scaled_mma";
+    sc.symbol = "tl.dot_scaled";
+    sc.source = ImplementationSource::Builtin;
+    sc.minimum = Reuse::Native;
+    sc.operands = "[M,K] x [K,N] FP8 E4M3FN with [M,K/32] and [N,K/32] E8M0 scales";
+    sc.layout = "register or descriptor tiles; MX8 scales grouped by 32 along K";
+    sc.accumulator = "f32";
+    sc.effects = "pure register results";
+    sc.numerical = "MX8 E8M0 block-scaled FP8 Tensor Core accumulation into FP32";
+    sc.estimator = "exits/triton::matrix-issues";
+    sc.costParameters = {"M", "N", "K"};
+    sc.typed = intentdsl::block::matrixTileContract(true);
+    sc.available = [](const TargetProfile &p) -> llvm::Error {
+      auto t = p.services.get<intentdsl::itsrc::TritonTarget>();
+      if (!t || !t->scaledMma)
+        return llvm::createStringError("missing Triton scaled MMA capability");
+      return llvm::Error::success();
+    };
+    sc.verify = dotSignature;
+    unit.implementations.push_back(std::move(sc));
+  }
+  {
+    ImplementationContract ac;
+    ac.name = "tile-atomic-add";
+    ac.operation = "triton_src.tile_atomic_add";
+    ac.symbol = "tl.atomic_add";
+    ac.source = ImplementationSource::Builtin;
+    ac.minimum = Reuse::Native;
+    ac.operands = "target view, projected tile address, f32/i32 update, optional i1 mask";
+    ac.layout = "global view address with relaxed device-scope atomic RMW";
+    ac.accumulator = "f32 (with reassoc) or i32";
+    ac.effects = "global read-modify-write";
+    ac.numerical = "associative/commutative relaxed atomic addition";
+    ac.estimator = "exits/triton::collective-steps";
+    ac.costParameters = {"participants", "width"};
+    TypedContract tc;
+    tc.effects = EffectMask::ReadWrite;
+    tc.shape.minOperands = 3;
+    tc.shape.maxOperands = 4;
+    tc.shape.minResults = 0;
+    tc.shape.maxResults = 0;
+    tc.operandTypes = {ScalarTypeKind::I1, ScalarTypeKind::I32,
+                       ScalarTypeKind::I64, ScalarTypeKind::F32};
+    tc.accumulatorTypes = {ScalarTypeKind::I32, ScalarTypeKind::F32};
+    ac.typed = std::move(tc);
+    ac.available = [](const TargetProfile &p) -> llvm::Error {
+      if (!p.services.get<intentdsl::block::OwnerMachine>())
+        return llvm::createStringError("missing CUDA execution capabilities");
+      return llvm::Error::success();
+    };
+    ac.verify = [](Operation *o) -> LogicalResult {
+      if (o->getAttrOfType<StringAttr>("order") != "relaxed" ||
+          o->getNumResults() != 0 ||
+          (o->getNumOperands() != 3 && o->getNumOperands() != 4))
+        return failure();
+      auto mem = dyn_cast<MemRefType>(o->getOperand(0).getType());
+      Type elem = getElementTypeOrSelf(o->getOperand(2).getType());
+      if (!mem || mem.getElementType() != elem ||
+          (!elem.isF32() && !elem.isInteger(32)) ||
+          shape(o->getOperand(1).getType()) != shape(o->getOperand(2).getType()))
+        return failure();
+      if (o->getNumOperands() == 4 &&
+          (!getElementTypeOrSelf(o->getOperand(3).getType()).isInteger(1) ||
+           shape(o->getOperand(3).getType()) != shape(o->getOperand(1).getType())))
+        return failure();
+      if (elem.isF32()) {
+        auto fm = o->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+        if (!fm ||
+            !bitEnumContainsAll(fm.getValue(), arith::FastMathFlags::reassoc))
+          return failure();
+      }
+      return success();
+    };
+    unit.implementations.push_back(std::move(ac));
+  }
+  {
+    ImplementationContract c;
+    c.name = "tile-sort";
+    c.operation = "triton_src.tile_sort";
+    c.symbol = "tl.sort";
+    c.source = ImplementationSource::Builtin;
+    c.minimum = Reuse::Native;
+    c.operands = "one signed integer register vector of power-of-two length";
+    c.layout = "one-dimensional CTA tile";
+    c.accumulator = "i32 or i64";
+    c.effects = "pure within program instance";
+    c.numerical = "exact ascending integer order";
+    c.estimator = "exits/triton::collective-steps";
+    c.costParameters = {"participants", "width"};
+    TypedContract tc;
+    tc.effects = EffectMask::None;
+    tc.shape.minOperands = tc.shape.maxOperands = 1;
+    tc.shape.minResults = tc.shape.maxResults = 1;
+    tc.operandTypes = tc.resultTypes = {ScalarTypeKind::I32, ScalarTypeKind::I64};
+    c.typed = std::move(tc);
+    c.available = [](const TargetProfile &p) -> llvm::Error {
+      if (!p.services.get<intentdsl::block::OwnerMachine>())
+        return llvm::createStringError("missing CUDA execution capabilities");
+      return llvm::Error::success();
+    };
+    c.verify = [](Operation *op) {
+      auto keys = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+      return success(keys && keys.getRank() == 1 && keys.hasStaticShape() &&
+                     (keys.getElementType().isInteger(32) || keys.getElementType().isInteger(64)) &&
+                     llvm::isPowerOf2_64(keys.getDimSize(0)) &&
+                     keys == op->getResult(0).getType());
+    };
+    unit.implementations.push_back(std::move(c));
+  }
+  {
+    ImplementationContract gc;
+    gc.name = "tile-gather";
+    gc.operation = "triton_src.tile_gather";
+    gc.symbol = "tl.gather";
+    gc.source = ImplementationSource::Builtin;
+    gc.minimum = Reuse::Native;
+    gc.operands = "source tile, in-bounds i32 index tile, gather axis";
+    gc.layout = "in-register / shared-memory indexed gather along declared axis";
+    gc.accumulator = "element type preserved from source tile";
+    gc.effects = "pure within program instance";
+    gc.numerical = "exact element selection";
+    gc.estimator = "exits/triton::collective-steps";
+    gc.costParameters = {"participants", "width"};
+    TypedContract tc;
+    tc.effects = EffectMask::None;
+    tc.shape.minOperands = 2;
+    tc.shape.maxOperands = 2;
+    tc.shape.minResults = 1;
+    tc.shape.maxResults = 1;
+    tc.operandTypes = {ScalarTypeKind::I32, ScalarTypeKind::I64,
+                       ScalarTypeKind::F16, ScalarTypeKind::BF16,
+                       ScalarTypeKind::F32};
+    tc.resultTypes = {ScalarTypeKind::I32, ScalarTypeKind::I64,
+                      ScalarTypeKind::F16, ScalarTypeKind::BF16,
+                      ScalarTypeKind::F32};
+    gc.typed = std::move(tc);
+    gc.available = [](const TargetProfile &p) -> llvm::Error {
+      if (!p.services.get<intentdsl::block::OwnerMachine>())
+        return llvm::createStringError("missing CUDA execution capabilities");
+      return llvm::Error::success();
+    };
+    gc.verify = [](Operation *o) -> LogicalResult {
+      if (!isMemoryEffectFree(o) || o->getNumOperands() != 2 ||
+          o->getNumResults() != 1)
+        return failure();
+      auto src = dyn_cast<RankedTensorType>(o->getOperand(0).getType());
+      auto idx = dyn_cast<RankedTensorType>(o->getOperand(1).getType());
+      auto res = dyn_cast<RankedTensorType>(o->getResult(0).getType());
+      auto axAttr = o->getAttrOfType<IntegerAttr>("axis");
+      if (!src || !idx || !res || !axAttr ||
+          !idx.getElementType().isInteger(32) ||
+          src.getRank() != idx.getRank() || res != idx.clone(src.getElementType()))
+        return failure();
+      int64_t ax = axAttr.getInt();
+      if (ax < 0 || ax >= src.getRank())
+        return failure();
+      for (int64_t d = 0; d < src.getRank(); ++d)
+        if (d != ax && src.getDimSize(d) != idx.getDimSize(d))
+          return failure();
+      return success();
+    };
+    unit.implementations.push_back(std::move(gc));
+  }
+  {
+    ImplementationContract hc;
+    hc.name = "tile-histogram";
+    hc.operation = "triton_src.tile_histogram";
+    hc.symbol = "tl.histogram";
+    hc.source = ImplementationSource::Builtin;
+    hc.minimum = Reuse::Native;
+    hc.operands = "1D i32 key tile, 1D i1 validity mask, power-of-2 bin count";
+    hc.layout = "CTA-local shared-memory histogram";
+    hc.accumulator = "i32 per-bin counts";
+    hc.effects = "pure within program instance";
+    hc.numerical = "exact integer counting over masked lanes";
+    hc.estimator = "exits/triton::collective-steps";
+    hc.costParameters = {"participants", "width"};
+    TypedContract tc;
+    tc.effects = EffectMask::None;
+    tc.shape.minOperands = 2;
+    tc.shape.maxOperands = 2;
+    tc.shape.minResults = 1;
+    tc.shape.maxResults = 1;
+    tc.shape.operandRanks = {1, 1};
+    tc.shape.resultRanks = {1};
+    tc.operandTypes = {ScalarTypeKind::I32, ScalarTypeKind::I1};
+    tc.resultTypes = {ScalarTypeKind::I32};
+    hc.typed = std::move(tc);
+    hc.available = [](const TargetProfile &p) -> llvm::Error {
+      if (!p.services.get<intentdsl::block::OwnerMachine>())
+        return llvm::createStringError("missing CUDA execution capabilities");
+      return llvm::Error::success();
+    };
+    hc.verify = [](Operation *o) -> LogicalResult {
+      if (!isMemoryEffectFree(o) || o->getNumOperands() != 2 ||
+          o->getNumResults() != 1)
+        return failure();
+      auto keys = dyn_cast<RankedTensorType>(o->getOperand(0).getType());
+      auto mask = dyn_cast<RankedTensorType>(o->getOperand(1).getType());
+      auto res = dyn_cast<RankedTensorType>(o->getResult(0).getType());
+      auto binsAttr = o->getAttrOfType<IntegerAttr>("bins");
+      if (!keys || !mask || !res || !binsAttr || keys.getRank() != 1 ||
+          mask.getRank() != 1 || res.getRank() != 1 ||
+          !keys.getElementType().isInteger(32) ||
+          !mask.getElementType().isInteger(1) ||
+          !res.getElementType().isInteger(32) ||
+          keys.getShape() != mask.getShape())
+        return failure();
+      int64_t bins = binsAttr.getInt();
+      return success(bins > 0 && llvm::isPowerOf2_64(bins) &&
+                     res.getDimSize(0) == bins);
+    };
+    unit.implementations.push_back(std::move(hc));
+  }
+  for (bool isXchg : {false, true}) {
+    ImplementationContract ac;
+    ac.name = isXchg ? "tile-atomic-xchg" : "tile-atomic-fetch-add";
+    ac.operation = isXchg ? "triton_src.tile_atomic_xchg"
+                          : "triton_src.tile_atomic_fetch_add";
+    ac.symbol = isXchg ? "tl.atomic_xchg" : "tl.atomic_add";
+    ac.source = ImplementationSource::Builtin;
+    ac.minimum = Reuse::Native;
+    ac.operands = "target view, projected tile address, f32/i32 operand, optional i1 mask";
+    ac.layout = "global view address with declared atomic order and scope";
+    ac.accumulator = "f32 (with reassoc) or i32";
+    ac.effects = "global read-modify-write";
+    ac.numerical = isXchg ? "atomic exchange" : "atomic fetch-add";
+    ac.estimator = "exits/triton::collective-steps";
+    ac.costParameters = {"participants", "width"};
+    TypedContract tc;
+    tc.effects = EffectMask::ReadWrite;
+    tc.shape.minOperands = 3;
+    tc.shape.maxOperands = 4;
+    tc.shape.minResults = isXchg ? 0 : 1;
+    tc.shape.maxResults = isXchg ? 0 : 1;
+    tc.operandTypes = {ScalarTypeKind::I1, ScalarTypeKind::I32,
+                       ScalarTypeKind::I64, ScalarTypeKind::F32};
+    if (!isXchg)
+      tc.resultTypes = {ScalarTypeKind::I32, ScalarTypeKind::F32};
+    tc.accumulatorTypes = {ScalarTypeKind::I32, ScalarTypeKind::F32};
+    ac.typed = std::move(tc);
+    ac.available = [](const TargetProfile &p) -> llvm::Error {
+      if (!p.services.get<intentdsl::block::OwnerMachine>())
+        return llvm::createStringError("missing CUDA execution capabilities");
+      return llvm::Error::success();
+    };
+    ac.verify = [isXchg](Operation *o) -> LogicalResult {
+      if (o->getNumResults() != (isXchg ? 0u : 1u) ||
+          (o->getNumOperands() != 3 && o->getNumOperands() != 4))
+        return failure();
+      auto ord = o->getAttrOfType<StringAttr>("order");
+      auto sc = o->getAttrOfType<StringAttr>("scope");
+      if (!ord || (ord != "relaxed" && ord != "acq_rel") || !sc ||
+          (sc != "block" && sc != "device"))
+        return failure();
+      auto mem = dyn_cast<MemRefType>(o->getOperand(0).getType());
+      Type elem = getElementTypeOrSelf(o->getOperand(2).getType());
+      if (!mem || mem.getElementType() != elem ||
+          (!elem.isF32() && !elem.isInteger(32)) ||
+          shape(o->getOperand(1).getType()) != shape(o->getOperand(2).getType()))
+        return failure();
+      if (!isXchg && o->getResult(0).getType() != o->getOperand(2).getType())
+        return failure();
+      if (o->getNumOperands() == 4 &&
+          (!getElementTypeOrSelf(o->getOperand(3).getType()).isInteger(1) ||
+           shape(o->getOperand(3).getType()) != shape(o->getOperand(1).getType())))
+        return failure();
+      if (!isXchg && elem.isF32()) {
+        auto fm = o->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+        if (!fm ||
+            !bitEnumContainsAll(fm.getValue(), arith::FastMathFlags::reassoc))
+          return failure();
+      }
+      return success();
+    };
+    unit.implementations.push_back(std::move(ac));
+  }
+  {
+    ImplementationContract lc;
+    lc.name = "cublas-gemm";
+    lc.operation = "triton_src.library_gemm";
+    lc.symbol = "torch.matmul";
+    lc.source = ImplementationSource::Builtin;
+    lc.minimum = Reuse::Library;
+    lc.operands = "2D contiguous lhs [M,K], materialized rhs workspace [K,N], output [M,N]";
+    lc.layout = "row-major contiguous 2D device views";
+    lc.accumulator = "f32";
+    lc.effects = "reads lhs and workspace, writes output on active CUDA stream";
+    lc.numerical = "cuBLAS GEMM with FP32 accumulation";
+    lc.estimator = "exits/triton::matrix-issues";
+    lc.costParameters = {"M", "N", "K"};
+    TypedContract tc;
+    tc.effects = EffectMask::ReadWrite;
+    tc.shape.minOperands = 3;
+    tc.shape.maxOperands = 3;
+    tc.shape.minResults = 0;
+    tc.shape.maxResults = 0;
+    tc.shape.operandRanks = {2, 2, 2};
+    tc.operandTypes = {ScalarTypeKind::F16, ScalarTypeKind::BF16,
+                       ScalarTypeKind::F32};
+    tc.accumulatorTypes = {ScalarTypeKind::F32};
+    lc.typed = std::move(tc);
+    lc.available = [](const TargetProfile &p) -> llvm::Error {
+      if (!p.services.get<intentdsl::block::MatrixTarget>())
+        return llvm::createStringError("missing CUDA matrix target capabilities");
+      return llvm::Error::success();
+    };
+    lc.verify = [](Operation *o) -> LogicalResult {
+      if (o->getNumOperands() != 3 || o->getNumResults() != 0)
+        return failure();
+      auto a = dyn_cast<MemRefType>(o->getOperand(0).getType());
+      auto b = dyn_cast<MemRefType>(o->getOperand(1).getType());
+      auto c = dyn_cast<MemRefType>(o->getOperand(2).getType());
+      if (!a || !b || !c || a.getRank() != 2 || b.getRank() != 2 ||
+          c.getRank() != 2)
+        return failure();
+      Type el = a.getElementType();
+      return success((el.isF16() || el.isBF16() || el.isF32()) &&
+                     b.getElementType() == el && c.getElementType() == el);
+    };
+    unit.implementations.push_back(std::move(lc));
+  }
+}
+} // namespace intentdsl::triton_pipeline

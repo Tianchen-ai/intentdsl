@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+// Binary16 interpreted as signed integers puts negative NaNs in [-1023,-1],
+// -Inf at -1024 and negative zero at -32768. Keep both signs of NaN and
+// all nonnegative patterns. Multiplication by the bit predicate preserves
+// the original payload or returns +0 without a floating conversion.
+__mlu_func__ void positive_half_or_nan(half *dst, const half *src, int n) {
+  asm volatile("fuse.nram.s16 [%[dst]], %[n], [%[src]], .ge(%[cut]), .mul([%[src]]);"
+               :: [dst]"r"(dst), [src]"r"(src), [n]"r"(n),
+                  [cut]"r"((int)-1023) : "memory");
+}
+
+// For binary32 the negative NaN encodings extend down to -0x7fffff.
+// Keep the comparison and the selection integral to preserve subnormals.
+__mlu_func__ void positive_float_or_nan(float *dst, const float *src, int n) {
+  asm volatile("fuse.nram.s32 [%[dst]], %[n], [%[src]], .ge(%[cut]), .mul([%[src]]);"
+               :: [dst]"r"(dst), [src]"r"(src), [n]"r"(n),
+                  [cut]"r"((int)-8388607) : "memory");
+}

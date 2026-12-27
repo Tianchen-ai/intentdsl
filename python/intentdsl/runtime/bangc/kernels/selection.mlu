@@ -1,0 +1,107 @@
+__mlu_func__ unsigned ordered_float_key(unsigned bits) {
+  if ((bits & 0x7fffffffu) == 0)
+    bits = 0;
+  return bits >> 31 ? ~bits : bits | 0x80000000u;
+}
+
+union SelectionValue {
+  float value;
+  unsigned bits;
+};
+
+// Replay the original insertion chain for unordered comparisons and narrow
+// winners. Move the original bits, including NaN payloads and signed zero.
+__mlu_func__ void select_ordered_scalar(float *values, int *indices,
+                                      float *row, int *, int n, int k, int) {
+  // Keep the stores in the same type as the caller's loads. Reinterpreting
+  // the published NRAM buffer as unsigned lets CNCC reuse the initial float.
+  volatile float *output = values;
+  const volatile float *input = row;
+  for (int j = 0; j < k; ++j) {
+    output[j] = -__builtin_inff();
+    indices[j] = -1;
+  }
+  for (int i = 0; i < n; ++i) {
+    SelectionValue value{input[i]};
+    int index = i;
+    for (int j = 0; j < k && index >= 0; ++j) {
+      SelectionValue old{output[j]};
+      int oldIndex = indices[j];
+      bool ordered = (value.bits & 0x7fffffffu) <= 0x7f800000u &&
+                     (old.bits & 0x7fffffffu) <= 0x7f800000u;
+      unsigned key = ordered_float_key(value.bits);
+      unsigned oldKey = ordered_float_key(old.bits);
+      if (oldIndex < 0 ||
+          (ordered && (key > oldKey || (key == oldKey && index < oldIndex)))) {
+        output[j] = value.value;
+        indices[j] = index;
+        value = old;
+        index = oldIndex;
+      }
+    }
+  }
+}
+
+__mlu_func__ void select_ordered(float *values, int *indices, float *row,
+                                 int *scratch, int n, int k, int width) {
+  float *mask = (float *)(scratch + width);
+  for (int first = 0; first < n; first += width) {
+    int live = n - first < width ? n - first : width;
+    __bang_band_scalar(scratch, (const int *)(row + first), 0x7fffffff, live);
+    __bang_ge_scalar(scratch, scratch, 0x7f800001, live);
+    __bang_int322float(mask, scratch, live, 0);
+    if (__bang_count(mask, live)) {
+      select_ordered_scalar(values, indices, row, scratch, n, k, width);
+      return;
+    }
+  }
+
+  // The mtp_372 argmax returns the first occurrence. Removing each winner
+  // therefore implements the same value/index order for positive normals.
+  int used = 0;
+  float *best = (float *)scratch;
+  for (; used < k; ++used) {
+    __bang_argmax(best, row, n);
+    __sync_compute();
+    float value = best[0];
+    unsigned index = ((unsigned *)best)[1];
+    if (!(value >= 0x1p-126f) || index >= (unsigned)n || row[index] != value)
+      break;
+    values[used] = row[index];
+    indices[used] = (int)index;
+    ((volatile float *)row)[index] = -__builtin_inff();
+  }
+  for (int i = 0; i < used; ++i)
+    row[indices[i]] = values[i];
+  if (used != k)
+    select_ordered_scalar(values, indices, row, scratch, n, k, width);
+}
+
+__mlu_func__ int filter_i32(int *dst, const int *src, const int *mask,
+                            int *scratch, int live) {
+  // The MLU370 stream filter transports 32-bit lanes; only the mask is numeric.
+  __bang_int322float((float *)scratch, mask, live, 0);
+  int count = __bang_filter((float *)dst, (const float *)src, (float *)scratch,
+                            live);
+  __sync_compute();
+  return count;
+}
+
+__mlu_func__ int filter_i32(int *dst, const int *src, const float *input,
+                            int *scratch, int live) {
+  __bang_band_scalar(scratch, (const int *)input, 0x7fffffff, live);
+  return filter_i32(dst, src, scratch, scratch, live);
+}
+
+__mlu_func__ void i32_ramp(int *dst, unsigned first, int live) {
+  int n = live < 32 ? live : 32;
+  for (int i = 0; i < n; ++i)
+    dst[i] = first + i;
+  __sync();
+  while (n < live) {
+    int take = live - n < n ? live - n : n;
+    __bang_add_scalar(dst + n, dst, n, take);
+    n += take;
+  }
+  __sync_compute();
+}

@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: Apache-2.0
+// The MTP-372 binary32 power unit accepts NRAM strips.  This path needs
+// explicit permission to flush input and output subnormals.  For subnormal
+// x, both exp2(x) and exp2(signed_zero(x)) round to exactly 1 in FP32.
+// The exponent mask clears the fraction of subnormal results only.
+__mlu_func__ void row_exp2_ftz(float *out, float *scratch, const float *in,
+                               int live, int lanes, bool bounded = false) {
+#if __BANG_ARCH__ == 372
+  // The verified panel bound means |x| <= 48 for every input. Issue the
+  // same pow2.nram.f32 as libdevice directly on complete strips. The
+  // instruction supports in-place input and output, including signed zero.
+  if (bounded && live == lanes && lanes > 0) {
+    __bang_pow2(out, in, lanes);
+    __sync_compute();
+    return;
+  }
+#endif
+  __cn_vector_exp2_f32(lanes, out, in);
+  __sync_compute();
+  if (bounded)
+    return;
+  // Adapted from intent_flush_subnormal_tile. Check every lane, including
+  // the last one. NaNs cannot hide a subnormal from this predicate.
+  if (live == lanes && lanes >= 64 && lanes % 64 == 0) {
+    __bang_ge_scalar(scratch, out, 0x1p-126f, lanes);
+    if (__bang_count(scratch, lanes) == (unsigned)lanes)
+      return;
+  }
+  asm volatile("fuse.nram.u32 [%[mask]], %[n], [%[value]], "
+               ".and(0x7f800000), .eq(0), .mul(0x007fffff), .xor(0xffffffff);"
+               :: [mask]"r"(scratch), [value]"r"(out), [n]"r"(lanes));
+  __bang_band((unsigned int *)out, (const unsigned int *)out,
+              (const unsigned int *)scratch, lanes);
+  __sync_compute();
+}
+
+// Segmented interpolation for the MTP-372 active unit. Only the explicit
+// afn + input/output FTZ contract may bind this implementation.
+//
+// For x = k + t, k nearest integer, the power is
+//   2^k * (1 + t * (log(2) + t * g(t))).
+// In each of 64 equal cells on [-1/2,1/2] approximate the smooth remainder
+// g(t) = sum_{j>=2} log(2)^j * t^(j-2) / j! by the secant shifted halfway
+// to the midpoint. With r = 8*t the active unit indexes floor(8*r)+32,
+// clipping the two endpoints. It selects the left cell at negative ties.
+// The 64 slopes below use r as input, followed by 64 intercepts. Outputs
+// approximate g(t)/64. The test regenerates both banks independently.
+// The secant error before shifting is bounded by max|g''|/(8*64^2),
+// with max|g''| <= sqrt(2)*log(2)^4/12. The final two factors of t
+// suppress the error near zero. Keep the four FP32 operations separate.
+static __mlu_const__ float power2_cells[128] = {
+    9.16721328e-05f, 9.21531609e-05f, 9.26372522e-05f, 9.31244358e-05f,
+    9.36147262e-05f, 9.41081526e-05f, 9.46047294e-05f, 9.51044858e-05f,
+    9.56074437e-05f, 9.61136247e-05f, 9.66230509e-05f, 9.7135744e-05f,
+    9.76517258e-05f, 9.81710327e-05f, 9.8693672e-05f, 9.92196801e-05f,
+    9.97490788e-05f, 0.000100281883f, 0.000100818128f, 0.000101357829f,
+    0.000101901023f, 0.000102447731f, 0.000102997968f, 0.000103551771f,
+    0.000104109167f, 0.000104670173f, 0.000105234816f, 0.000105803127f,
+    0.000106375133f, 0.000106950858f, 0.00010753033f, 0.000108113578f,
+    0.000108700624f, 0.000109291497f, 0.000109886227f, 0.000110484842f,
+    0.000111087371f, 0.000111693837f, 0.000112304282f, 0.000112918715f,
+    0.000113537179f, 0.000114159702f, 0.000114786308f, 0.000115417031f,
+    0.000116051902f, 0.00011669095f, 0.000117334203f, 0.00011798169f,
+    0.000118633448f, 0.000119289507f, 0.000119949895f, 0.000120614648f,
+    0.000121283796f, 0.000121957368f, 0.000122635407f, 0.000123317921f,
+    0.000124004975f, 0.000124696584f, 0.000125392777f, 0.000126093611f,
+    0.000126799088f, 0.000127509265f, 0.000128224172f, 0.000128943837f,
+    0.00372170797f, 0.00372357201f, 0.00372538739f, 0.00372715341f,
+    0.00372886937f, 0.00373053458f, 0.00373214833f, 0.00373371015f,
+    0.0037352189f, 0.00373667432f, 0.00373807503f, 0.00373942102f,
+    0.0037407109f, 0.00374194421f, 0.00374312f, 0.00374423782f,
+    0.0037452965f, 0.00374629558f, 0.00374723389f, 0.00374811096f,
+    0.00374892564f, 0.00374967745f, 0.00375036523f, 0.00375098828f,
+    0.00375154568f, 0.00375203649f, 0.00375245977f, 0.00375281507f,
+    0.00375310099f, 0.00375331682f, 0.00375346164f, 0.00375353452f,
+    0.00375353452f, 0.00375346071f, 0.00375331193f, 0.00375308748f,
+    0.0037527862f, 0.00375240715f, 0.00375194917f, 0.00375141157f,
+    0.00375079317f, 0.00375009282f, 0.00374930934f, 0.00374844205f,
+    0.00374748977f, 0.00374645134f, 0.00374532561f, 0.0037441114f,
+    0.00374280801f, 0.00374141382f, 0.0037399279f, 0.00373834907f,
+    0.00373667618f, 0.00373490807f, 0.00373304333f, 0.00373108103f,
+    0.00372902001f, 0.00372685865f, 0.003724596f, 0.00372223067f,
+    0.00371976127f, 0.00371718686f, 0.00371450605f, 0.0037117172f,
+};
+
+#if __BANG_ARCH__ == 372
+__mlu_func__ void power2_normal_strip(float *d, float *z, const float *x,
+                                       float *residual, const float *cells,
+                                       const float *settings, int n) {
+  // |x| <= 48 guarantees a normal result and an exact residual
+  // after rounding k. Consume x before reusing its storage for d.
+  __bang_add_scalar(z, x, 12582912.0f, n);
+  asm volatile("fuse.nram.f32 [%[r]], %[n], [%[z]], .mul(0xbf800000), "
+               ".add(0x4b400000), .add([%[x]]), .mul(0x41000000);"
+               :: [r]"r"(residual), [z]"r"(z), [x]"r"(x), [n]"r"(n) : "memory");
+  __bang_active_f32(d, residual, cells, settings, n, 128, 1);
+  asm volatile("fuse.nram.f32 [%[d]], %[n], [%[d]], .mul([%[r]]), "
+               ".add(0x3db17218), .mul([%[r]]), .add(0x3f800000);"
+               :: [d]"r"(d), [r]"r"(residual), [n]"r"(n) : "memory");
+  asm volatile("fuse.nram.u32 [%[d]], %[n], [%[z]], .mul(8388608), .add([%[d]]);"
+               :: [d]"r"(d), [z]"r"(z), [n]"r"(n) : "memory");
+}
+#endif
+
+__mlu_func__ void row_exp2_table_ftz(float *out, float *scratch, const float *in,
+                                     int live, int lanes, bool bounded = false) {
+#if __BANG_ARCH__ == 372
+  if (live == lanes && lanes >= 4096 && lanes % 128 == 0) {
+    if (!bounded) {
+      // Ordered f32 magnitudes also reject all NaNs and infinities.
+      asm volatile("fuse.nram.u32 [%[s]], %[n], [%[x]], "
+                   ".and(0x7fffffff), .lt(0x42400001), .mul(0x3f800000);"
+                   :: [s]"r"(scratch), [n]"r"(lanes), [x]"r"(in) : "memory");
+      bounded = __bang_count(scratch, lanes) == (unsigned)lanes;
+    }
+    __nram__ float cells[128] __attribute__((aligned(128)));
+    __nram__ float settings[128] __attribute__((aligned(128)));
+    __nram__ float residual[32768] __attribute__((aligned(128)));
+    __memcpy(cells, power2_cells, sizeof(power2_cells), GDRAM2NRAM);
+    __bang_write_value(settings, 128, 1.0f);
+    __sync_compute();
+    // Keep the uniform case as a separate loop. Inserting the repair
+    // branch into the strip inhibits constant-size vector issue on MTP.
+    if (bounded) {
+      for (int j = 0; j < lanes; j += 32768) {
+        int n = lanes - j < 32768 ? lanes - j : 32768;
+        power2_normal_strip(out + j, scratch + j, in + j, residual, cells,
+                            settings, n);
+      }
+    } else {
+      // Reuse the same workspace for the residual, native result and
+      // mask. Exceptional lanes must not change ordinary neighbors,
+      // even if the input and output are the same buffer.
+      float *native = residual + 8192;
+      int *keep = (int *)(residual + 16384);
+      for (int j = 0; j < lanes; j += 8192) {
+        int n = lanes - j < 8192 ? lanes - j : 8192;
+        float *d = out + j, *z = scratch + j;
+        const float *x = in + j;
+        row_exp2_ftz(native, z, x, n, n);
+        asm volatile("fuse.nram.u32 [%[m]], %[n], [%[x]], "
+                     ".and(0x7fffffff), .lt(0x42400001), .mul(0xffffffff);"
+                     :: [m]"r"(keep), [n]"r"(n), [x]"r"(x) : "memory");
+        __bang_band((int *)d, (const int *)x, keep, n);
+        power2_normal_strip(d, z, d, residual, cells, settings, n);
+        __bang_bxor((int *)z, (const int *)d, (const int *)native, n);
+        __bang_band((int *)z, (const int *)z, keep, n);
+        __bang_bxor((int *)d, (const int *)native, (const int *)z, n);
+      }
+    }
+    __sync_compute();
+    return;
+  }
+#endif
+  row_exp2_ftz(out, scratch, in, live, lanes, bounded);
+}

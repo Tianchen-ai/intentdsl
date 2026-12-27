@@ -1,0 +1,170 @@
+#include "Printer.h"
+#include "../ir/TaskTypes.h"
+#include "intentdsl/levels/algorithm/kir/ir/Storage.h"
+#include "intentdsl/levels/execution/cpu/ir/QuantDecode.h"
+
+namespace intentdsl::rvv_pipeline {
+void addHostMemoryRules(TerminalPrinter &p) {
+  auto &rules = p.operations;
+  auto workspaceDecl = [](const LocalOpView &view, PrintContext &c) {
+    auto type = cHostScalarType(view.attrOfType<TypeAttr>("elem_type").getValue());
+    auto slot = std::to_string(view.attrOfType<IntegerAttr>("ws_slot").getInt());
+    c.line(type + " *" + view.result(0).str() + " = (" + type +
+           "*)intent_ws_acquire(" + slot + ", (size_t)(" +
+           view.operand(0).str() + ") * sizeof(" + type + "));");
+  };
+  addEnterRule(p, HostAllocOp::getOperationName(),
+               [workspaceDecl](const LocalOpView &view, PrintContext &c) {
+    workspaceDecl(view, c);
+    c.line("if (!" + view.result(0).str() +
+           ") { int32_t _ws_e = 0; __atomic_compare_exchange_n(&intent_status, &_ws_e, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); }");
+    return llvm::Error::success();
+  });
+  addEnterRule(p, HostWorkspaceBufferOp::getOperationName(),
+               [workspaceDecl](const LocalOpView &view, PrintContext &c) {
+    std::string frees;
+    auto slots = view.attrOfType<DenseI64ArrayAttr>("cleanup_slots");
+    for (auto [i, slot] : llvm::enumerate(slots.asArrayRef()))
+      frees += "intent_ws_release(" + std::to_string(slot) + ", " +
+               view.operand(1 + i).str() + ");";
+    workspaceDecl(view, c);
+    c.line("if (!" + view.result(0).str() + ") { " + frees + "return 2; }");
+    return llvm::Error::success();
+  });
+  addEnterRule(p, HostStackBufferOp::getOperationName(),
+               [](const LocalOpView &view, PrintContext &c) {
+    auto type = cHostScalarType(view.attrOfType<TypeAttr>("elem_type").getValue());
+    auto align = std::to_string(view.attrOfType<IntegerAttr>("alignment").getInt());
+    auto count = view.operand(0).str();
+    if (auto n = view.attrOfType<IntegerAttr>("static_count"))
+      count = std::to_string(n.getInt());
+    c.line("_Alignas(" + align + ") " + type + " " + view.result(0).str() +
+           "[" + count + "];");
+    return llvm::Error::success();
+  });
+  addEnterRule(p, HostInvocationBufferOp::getOperationName(),
+               [](const LocalOpView &view, PrintContext &c) {
+    auto type = cHostScalarType(view.attrOfType<TypeAttr>("elem_type").getValue());
+    auto name = view.result(0).str();
+    c.line(type + " *" + name + " = (" + type + "*)malloc((size_t)(" +
+           view.operand(0).str() + ") * sizeof(" + type + "));");
+    std::string cleanup;
+    for (unsigned i = 1; i < view.numOperands(); ++i)
+      cleanup += "free(" + view.operand(i).str() + "); ";
+    c.line("if (!" + name + ") { " + cleanup + "return 2; }");
+    return llvm::Error::success();
+  });
+
+  addEnterRule(p, HostLoadScalarOp::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               std::string elemTy = cHostScalarType(
+                   view.attrOfType<TypeAttr>("elem_type").getValue());
+               std::string resTy = cHostScalarType(view.resultType(0));
+               c.line("const " + resTy + " " + view.result(0).str() + " = (" +
+                      resTy + ")(((const " + elemTy + "*)(" +
+                      view.operand(0).str() + "))[" + view.operand(1).str() +
+                      "]);");
+               return llvm::Error::success();
+             });
+
+  addEnterRule(p, HostMx8ScaleOp::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               c.line("const float " + view.result(0).str() +
+                      " = g_mx8_scale[((const uint8_t*)(" +
+                      view.operand(0).str() + "))[" + view.operand(1).str() +
+                      "]];");
+               return llvm::Error::success();
+             });
+
+  addEnterRule(p, HostCopyElementOp::getOperationName(),
+               [](const LocalOpView &v, PrintContext &c) {
+    auto t = cHostScalarType(v.attrOfType<TypeAttr>("element").getValue());
+    c.line("((" + t + "*)(" + v.operand(0).str() + "))[" + v.operand(1).str() +
+           "] = ((const " + t + "*)(" + v.operand(2).str() + "))[" + v.operand(3).str() + "];");
+    return llvm::Error::success();
+  });
+  addEnterRule(p, HostStoreElementOp::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) {
+               auto dst =
+                   cHostScalarType(view.attrOfType<TypeAttr>("dst_type").getValue());
+               c.line("((" + dst + "*)(" + view.operand(0).str() + "))[" +
+                      view.operand(1).str() + "] = " + view.operand(2).str() + ";");
+               return llvm::Error::success();
+             });
+  rules[HostMx8ScaleElementOp::getOperationName().str()] = PrintRule::format(
+      "((float*)($0))[$1] = g_mx8_scale[((const uint8_t*)($2))[$3]];");
+  rules[HostMx8MulElementOp::getOperationName().str()] = PrintRule::format(
+      "((float*)($0))[$1] = g_mx8_val[((const uint8_t*)($2))[$3]] * $4;");
+  addEnterRule(p, HostOrNonfiniteOp::getOperationName(),
+               [](const LocalOpView &view, PrintContext &c) {
+                 auto type = cHostScalarType(view.attrOfType<TypeAttr>("src_type").getValue());
+                 auto bits = view.attrOfType<IntegerAttr>("exponent_mask").getInt();
+                 std::string mask = "0x" + llvm::utohexstr(bits, true) + "u";
+                 std::string comparison = " == " + mask;
+                 if (auto limit =
+                         view.attrOfType<IntegerAttr>("magnitude_limit")) {
+                   auto width =
+                       cast<IntegerType>(
+                           view.attrOfType<TypeAttr>("src_type").getValue())
+                           .getWidth();
+                   mask = "0x" +
+                          llvm::utohexstr(
+                              APInt::getSignedMaxValue(width).getZExtValue(),
+                              true) +
+                          "u";
+                   comparison =
+                       " >= " + std::to_string(limit.getInt() + 1) + "u";
+                 }
+                 auto flag = view.operand(0).str();
+                 c.line(flag + " = " + flag + " | ((((const " + type + "*)(" +
+                        view.operand(1).str() + "))[" + view.operand(2).str() +
+                        "] & " + mask + ")" + comparison + ");");
+                 return llvm::Error::success();
+               });
+
+  addEnterRule(p, HostViewPtrOp::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               Type elemTy = view.attrOfType<TypeAttr>("elem_type").getValue();
+               bool isConst = view.attrOfType<BoolAttr>("is_const").getValue();
+               std::string ptrTy =
+                   (isConst ? "const " : "") + cHostScalarType(elemTy) + " *";
+               std::string outN = view.result(0).str();
+               std::string rawBase = "(" + ptrTy + ")(" + view.operand(0).str() + ")";
+               if (view.numOperands() > 1)
+                 c.line(ptrTy + outN + " = " + rawBase + " + (ptrdiff_t)" +
+                        view.operand(1).str() + ";");
+               else
+                 c.line(ptrTy + outN + " = " + rawBase + ";");
+               return llvm::Error::success();
+             });
+
+  addEnterRule(p, HostCallTaskOp::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               unsigned arity = view.numOperands() - 2;
+               SmallVector<std::string> args;
+               for (unsigned i = 0; i < arity; ++i)
+                 args.push_back(view.operand(i).str());
+               args.push_back("(size_t)" + view.operand(arity).str());
+               args.push_back("(size_t)" + view.operand(arity + 1).str());
+               for (int64_t st :
+                    view.attrOfType<DenseI64ArrayAttr>("strides").asArrayRef())
+                 args.push_back("(size_t)" + std::to_string(st) + "ULL");
+               c.line("matrix_panel_instance(" + llvm::join(args, ", ") + ");");
+               return llvm::Error::success();
+             });
+
+  addEnterRule(p, HostFreeOp::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               std::string name = view.operand(0).str();
+               if (view.attr("invocation")) {
+                 c.line("free(" + name + ");");
+                 return llvm::Error::success();
+               }
+               int64_t wsSlot =
+                   view.attrOfType<IntegerAttr>("ws_slot").getInt();
+               c.line("intent_ws_release(" + std::to_string(wsSlot) + ", " +
+                      name + ");");
+               return llvm::Error::success();
+             });
+}
+} // namespace intentdsl::rvv_pipeline

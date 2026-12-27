@@ -1,0 +1,15 @@
+IntentDSL
+
+The vector code generator and the quantized record kernels include
+adaptations of Weft's RVVContraction, RVVBitplanes, RVVPartial and FieldStorage.
+
+Weft
+Copyright 2026 Weft contributors
+
+Weft is distributed under the Apache License, Version 2.0.
+Third-party components retain their respective copyrights and licenses.
+
+The Mojo exponential kernels include adaptations of SLEEF 3.6.1.
+Copyright Naoki Shibata and contributors 2010 - 2024.
+The Boost Software License, Version 1.0, is reproduced in the affected
+source files and in emitted programs that use those implementations.

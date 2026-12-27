@@ -1,0 +1,324 @@
+__mlu_func__ float row_sum(float *scratch, const float *input, int count) {
+  int full = count / 32 * 32;
+  float value = 0.0f;
+  if (full >= 256) {
+    __nram__ float w_sum[128] __attribute__((aligned(128)));
+    int full128 = count / 128 * 128;
+    __bang_sumpool(w_sum, input, 128, full128 / 128, 1, full128 / 128, 1, 1, 1);
+    __bang_sumpool(scratch, w_sum, 32, 4, 1, 4, 1, 1, 1);
+    __bang_reduce_sum(scratch, scratch, 32);
+    __sync_compute();
+    value = ((volatile float *)scratch)[0];
+    // Fold a long suffix through the same local pool. A short scalar
+    // suffix avoids starting another transfer for just a few elements.
+    int tail = count - full128;
+    if (tail >= 16) {
+      __bang_write_value(w_sum, 128, 0.0f);
+      __sync_compute();
+      __memcpy(w_sum, input + full128, tail * sizeof(float), NRAM2NRAM);
+      __sync_io();
+      __bang_sumpool(scratch, w_sum, 32, 4, 1, 4, 1, 1, 1);
+      __bang_reduce_sum(scratch, scratch, 32);
+      __sync_compute();
+      value += ((volatile float *)scratch)[0];
+    } else {
+      for (int k = full128; k < count; ++k)
+        value += input[k];
+    }
+    return value;
+  }
+  if (full) {
+    __bang_sumpool(scratch, input, 32, full / 32, 1, full / 32, 1, 1, 1);
+    __bang_reduce_sum(scratch, scratch, 32);
+    __sync_compute();
+    value = ((volatile float *)scratch)[0];
+  }
+  for (int k = full; k < count; ++k)
+    value += input[k];
+  return value;
+}
+
+__mlu_func__ void group_sum_stage(float *slot_scratch, const float *input,
+                                  int members, int pitch, int live) {
+  if (live == pitch && (pitch % 32 == 0) && pitch > 0) {
+    if (members > 1) {
+      __bang_sumpool(slot_scratch, input, 32, members, pitch / 32, 1,
+                     pitch / 32, 1, 1);
+      for (int j = 0; j < members; ++j)
+        __bang_reduce_sum(slot_scratch + j * 32, slot_scratch + j * 32, 32);
+    } else {
+      __bang_sumpool(slot_scratch, input, 32, pitch / 32, 1, pitch / 32, 1, 1,
+                     1);
+      __bang_reduce_sum(slot_scratch, slot_scratch, 32);
+    }
+  }
+}
+
+__mlu_func__ void group_sum_finish(float *out, float *slot_scratch,
+                                   const float *input, int members, int pitch,
+                                   int live) {
+  if (live == pitch && (pitch % 32 == 0) && pitch > 0) {
+    for (int j = 0; j < members; ++j)
+      out[j] = ((const volatile float *)(slot_scratch + j * 32))[0];
+    return;
+  }
+  for (int j = 0; j < members; ++j)
+    out[j] = row_sum(slot_scratch, input + j * pitch, live);
+}
+
+__mlu_func__ void group_sum(float *out, float *scratch, const float *input,
+                            int members, int pitch, int live, bool nram_out) {
+  if (nram_out && ((unsigned long)out % 64 == 0) &&
+      members >= 32 && (members % 32 == 0) &&
+      live == pitch && (pitch % 32 == 0)) {
+    __bang_transpose(scratch, input, members, pitch);
+    __bang_sumpool(out, scratch, members, pitch, 1, pitch, 1, 1, 1);
+    __sync_compute();
+    return;
+  }
+  if (members > 1 && members <= 16 && live == pitch && pitch >= 256 &&
+      (pitch % 128 == 0)) {
+    __nram__ float w_pool[2048] __attribute__((aligned(128)));
+    __bang_sumpool(w_pool, input, 128, members, pitch / 128, 1, pitch / 128, 1,
+                   1);
+    __bang_sumpool(scratch, w_pool, 32, members, 4, 1, 4, 1, 1);
+    // Each 128-byte group is reduced independently. Keep the same two
+    // pool stages and gather only the first lane of each result group.
+    __bang_reduce_sum(scratch, scratch, members * 32);
+    __sync_compute();
+    if (nram_out && ((unsigned long)out % 64 == 0)) {
+      __memcpy(out, scratch, sizeof(float), NRAM2NRAM,
+               sizeof(float), 32 * sizeof(float), members - 1);
+      __sync_move();
+    } else {
+      for (int j = 0; j < members; ++j)
+        out[j] = ((volatile float *)(scratch + j * 32))[0];
+    }
+    return;
+  }
+  if (members > 1 && live == pitch && (pitch % 32 == 0)) {
+    __bang_sumpool(scratch, input, 32, members, pitch / 32, 1, pitch / 32, 1,
+                   1);
+    for (int j = 0; j < members; ++j)
+      __bang_reduce_sum(scratch + j * 32, scratch + j * 32, 32);
+    __sync_compute();
+    for (int j = 0; j < members; ++j)
+      out[j] = ((volatile float *)(scratch + j * 32))[0];
+    return;
+  }
+  for (int j = 0; j < members; ++j)
+    out[j] = row_sum(scratch, input + j * pitch, live);
+}
+
+__mlu_func__ bool vec_all_non_nan_aligned(const float *input, int total,
+                                          float *w_acc) {
+  if (total == 64) {
+    __bang_eq(w_acc, (float *)input, (float *)input, 64);
+    return __bang_count(w_acc, 64) == 64U;
+  }
+  if (total == 128) {
+    __bang_eq(w_acc, (float *)input, (float *)input, 128);
+    return __bang_count(w_acc, 128) == 128U;
+  }
+  int ch = (total >= 256 && (total % 128 == 0)) ? 128 : 64;
+  __bang_sumpool(w_acc, (float *)input, ch, 1, total / ch, 1, total / ch, 1, 1);
+  __bang_eq(w_acc, w_acc, w_acc, ch);
+  return __bang_count(w_acc, ch) == (unsigned)ch;
+}
+
+__mlu_func__ bool vec_has_pos_zero_aligned(const float *input, int count,
+                                           float *w_tmp) {
+  for (int off = 0; off < count; off += 1024) {
+    int ch = (count - off < 1024) ? (count - off) : 1024;
+    __bang_eq_scalar((int *)w_tmp, (const int *)(input + off), 0, ch);
+    __bang_int322float(w_tmp, (const int *)w_tmp, ch, 0);
+    if (__bang_count(w_tmp, ch) > 0)
+      return true;
+  }
+  return false;
+}
+
+// cncc 4.7.2, mtp_372: __bang_maxpool + __bang_argmax preserves normals,
+// subnormals, and +-Inf, deviating from IEEE maxNum only when a reduced channel
+// holds NaN or when [+0.0f, -0.0f] ties resolve to -0.0f. Check NaN-freedom and
+// disambiguate -0.0f in vector lanes; mask NaN lanes to -INFINITY otherwise.
+__mlu_func__ float row_max_num(float *scratch, const float *input, int count) {
+  (void)scratch;
+  if (count <= 0)
+    return -INFINITY;
+  __nram__ float w_acc[384] __attribute__((aligned(128)));
+  __nram__ float w_tmp[1024] __attribute__((aligned(128)));
+  if (count >= 64 && (count % 64 == 0) &&
+      (((unsigned long)input) & 63UL) == 0) {
+    if (count >= 256 && (count % 128 == 0)) {
+      __bang_maxpool(w_acc + 128, (float *)input, 128, 1, count / 128, 1,
+                     count / 128, 1, 1);
+      __bang_maxpool(w_acc + 256, w_acc + 128, 32, 1, 4, 1, 4, 1, 1);
+    } else {
+      __bang_maxpool(w_acc + 256, (float *)input, 32, 1, count / 32, 1,
+                     count / 32, 1, 1);
+    }
+    __bang_argmax(w_acc + 320, w_acc + 256, 32);
+    if (vec_all_non_nan_aligned(input, count, w_acc)) {
+      __sync_compute();
+      union {
+        float f;
+        unsigned u;
+      } pk;
+      pk.f = ((volatile float *)w_acc)[320];
+      if (pk.u == 0x80000000U && vec_has_pos_zero_aligned(input, count, w_tmp))
+        return 0.0f;
+      return pk.f;
+    }
+  }
+
+  float *w_max = w_tmp;
+  int *w_msk = (int *)(w_tmp + 512);
+  __bang_write_value(w_acc, 64, -INFINITY);
+  bool saw_plus_zero = false;
+  for (int off = 0; off < count; off += 512) {
+    int valid = (count - off < 512) ? (count - off) : 512;
+    if (valid < 512 || (((unsigned long)(input + off)) & 63UL) != 0) {
+      __bang_write_value(w_max, 512, -INFINITY);
+      __sync_compute();
+      __memcpy(w_max, input + off, valid * sizeof(float), NRAM2NRAM);
+      __sync_io();
+    } else {
+      // Adding +0 would convert every -0 in a complete block into +0
+      // before testing whether a positive zero was present.
+      __bang_band_scalar((int *)w_max, (const int *)(input + off), -1, 512);
+    }
+    __bang_eq_scalar(w_msk, (const int *)w_max, 0, 512);
+    __bang_int322float((float *)w_msk, w_msk, 512, 0);
+    if (__bang_count((float *)w_msk, valid) > 0)
+      saw_plus_zero = true;
+    __bang_band_scalar(w_msk, (const int *)w_max, 0x7fffffff, 512);
+    __bang_lt_scalar(w_msk, w_msk, 0x7f800001, 512);
+    __bang_mul_scalar(w_msk, w_msk, -1, 512);
+    __bang_band((char *)w_max, (const char *)w_max, (const char *)w_msk,
+                512 * 4);
+    __bang_bnot((char *)w_msk, (const char *)w_msk, 512 * 4);
+    __bang_band_scalar(w_msk, w_msk, (int)0xff800000U, 512);
+    __bang_bor((char *)w_max, (const char *)w_max, (const char *)w_msk,
+               512 * 4);
+    __bang_maxpool(w_acc + 32, w_max, 32, 1, 16, 1, 16, 1, 1);
+    __bang_maxequal(w_acc, w_acc, w_acc + 32, 32);
+  }
+  __bang_argmax(w_acc + 32, w_acc, 32);
+  __sync_compute();
+  union {
+    float f;
+    unsigned u;
+  } res;
+  res.f = ((volatile float *)w_acc)[32];
+  if (res.u == 0x80000000U && saw_plus_zero)
+    return 0.0f;
+  return res.f;
+}
+
+__mlu_func__ void group_max_num(float *out, float *scratch, const float *input,
+                                int members, int pitch, int live, bool nram_out) {
+  if (nram_out && ((unsigned long)out % 64 == 0) &&
+      members >= 32 && (members % 32 == 0) &&
+      live == pitch && (pitch % 32 == 0)) {
+    int n = members * pitch;
+    __bang_transpose(scratch, input, members, pitch);
+    __bang_maxpool(out, scratch, members, pitch, 1, pitch, 1, 1, 1);
+    // The transpose still holds all original lanes. An ordered self
+    // comparison detects either sign of NaN without changing the input.
+    __bang_eq(scratch, scratch, scratch, n);
+    if (__bang_count(scratch, n) == (unsigned)n) {
+      __bang_eq_scalar((int *)scratch, (const int *)out, (int)0x80000000U,
+                       members);
+      __bang_int322float(scratch, (const int *)scratch, members, 0);
+      if (__bang_count(scratch, members) == 0)
+        return;
+    }
+  }
+  if (members > 1 && members <= 16 && live == pitch && pitch >= 256 &&
+      pitch < 65536 && (pitch % 128 == 0) &&
+      (((unsigned long)input | (unsigned long)scratch) & 63UL) == 0) {
+    __nram__ float w_acc[128] __attribute__((aligned(128)));
+    __nram__ float w_tmp[1024] __attribute__((aligned(128)));
+    // The native extrema index covers an entire bounded row. Keep each
+    // value/index pair separate and consult the original data for both
+    // NaN detection and signed-zero ties.
+    for (int j = 0; j < members; ++j)
+      __bang_argmax(scratch + j * 32, (float *)input + j * pitch, pitch);
+    if (vec_all_non_nan_aligned(input, members * pitch, w_acc)) {
+      __sync_compute();
+      for (int j = 0; j < members; ++j) {
+        union {
+          float f;
+          unsigned u;
+        } pk;
+        pk.f = ((volatile float *)(scratch + j * 32))[0];
+        if (pk.u == 0x80000000U &&
+            vec_has_pos_zero_aligned(input + j * pitch, pitch, w_tmp))
+          pk.f = 0.0f;
+        out[j] = pk.f;
+      }
+      return;
+    }
+  }
+  if (members > 1 && live == pitch && pitch >= 64 && (pitch % 64 == 0) &&
+      (((unsigned long)input | (unsigned long)scratch) & 63UL) == 0) {
+    __nram__ float w_acc[128] __attribute__((aligned(128)));
+    __nram__ float w_tmp[1024] __attribute__((aligned(128)));
+    __bang_maxpool(scratch, (float *)input, 32, members, pitch / 32, 1,
+                   pitch / 32, 1, 1);
+    for (int j = 0; j < members; ++j)
+      __bang_argmax(scratch + j * 32, scratch + j * 32, 32);
+    if (vec_all_non_nan_aligned(input, members * pitch, w_acc)) {
+      __sync_compute();
+      for (int j = 0; j < members; ++j) {
+        union {
+          float f;
+          unsigned u;
+        } pk;
+        pk.f = ((volatile float *)(scratch + j * 32))[0];
+        if (pk.u == 0x80000000U &&
+            vec_has_pos_zero_aligned(input + j * pitch, pitch, w_tmp))
+          pk.f = 0.0f;
+        out[j] = pk.f;
+      }
+      return;
+    }
+  }
+  for (int j = 0; j < members; ++j)
+    out[j] = row_max_num(scratch, input + j * pitch, live);
+}
+
+// The caller proves that input is the exact widening of this full dense
+// FP16 panel. Only the predicate is conditional: maxNum is always computed.
+__mlu_func__ bool checked_group_max_num(float *out, float *scratch,
+                                        const float *input, const half *raw,
+                                        int rows, int pitch, int limit_bits) {
+  int n = rows * pitch;
+  half *mask = (half *)scratch;
+  if (((unsigned long)raw & 63UL) == 0) {
+    asm volatile("fuse.nram.u16 [%[s]], %[n], [%[a]], "
+                 ".and(0x7fff), .lt(%[limit]), .mul(0x3c00);"
+                 :: [s]"r"(mask), [n]"r"(n), [a]"r"(raw),
+                    [limit]"r"(limit_bits) : "memory");
+    if (__bang_count(mask, n) == (unsigned)n) {
+      // One aligned slot per value/index pair. Keep conversions disjoint.
+      float *peaks = scratch + 32 * rows;
+      for (int i = 0; i < rows; ++i)
+        __bang_argmax(mask + i * 64, (half *)raw + i * pitch, pitch);
+      __bang_half2float(peaks, mask, rows * 64);
+      __sync_compute();
+      bool ordinary = true;
+      for (int i = 0; i < rows; ++i) {
+        float peak = ((volatile float *)peaks)[i * 64];
+        // Defer signed-zero ties and subnormal maxima to the FP32 path.
+        ordinary &= peak <= -0x1p-14f || peak >= 0x1p-14f;
+        out[i] = peak;
+      }
+      if (ordinary)
+        return true;
+    }
+  }
+  group_max_num(out, scratch, input, rows, pitch, pitch, true);
+  return false;
+}

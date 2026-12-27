@@ -1,0 +1,172 @@
+#include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
+#include "intentdsl/levels/execution/cpu/ir/Task.h"
+namespace intentdsl::mojo_pipeline {
+void registerBlockCost(intentdsl::compiler::Pipeline &u) {
+  u.costModels.push_back(
+      {"register-block", "levels/execution/cpu::matrix-partition", "2",
+        [](mlir::Operation *op, const intentdsl::compiler::StructuralCandidate &c,
+           intentdsl::compiler::CostContext &ctx)
+            -> llvm::Expected<intentdsl::compiler::CostEstimate> {
+          const auto t = mlir::cast<mlir::DenseI64ArrayAttr>(c.value);
+          auto &dot = intentdsl::cpu::calculation(*op);
+          intentdsl::compiler::CostEstimate e;
+          e.scope = "one output task";
+          e.bottleneck = "SIMD register file";
+          auto g = intentdsl::kir::contractionShape(
+              dot, op->getOperand(0),
+              *ctx.target.services.get<intentdsl::CallFacts>());
+          if (!g)
+            return g.takeError();
+          double columns = std::ceil(double(t[1]) / t[3]),
+                 live = t[0] * columns + columns +
+                        (t[4] == 2 ? double(t[0]) + 2. : 1.);
+          double kSteps = g->k / (t[4] == 2 ? 4. : t[4] == 4 ? 2. : 1.);
+          double spill = std::max(0., live - (t[3] == 16 ? 32 : 16)) * t[3] *
+                         4 * 2 * kSteps;
+          e.terms["live_vectors"] = {live, "count"};
+          e.terms["spill_bytes_per_task"] = {spill, "B"};
+          double widths =
+              ctx.target.services.get<intentdsl::cpu::RowMachine>()->workers *
+              t[3];
+          double l1Loads = kSteps * (t[0] + columns);
+          bool needsWiden = false;
+          if (t[4] != 2 && t[4] != 3 && t[4] != 4 &&
+              dot.getName().stripDialect() != "scaled_contract" &&
+              dot.getName().stripDialect() != "quant_contract") {
+            auto inBytes =
+                mlir::cast<mlir::MemRefType>(dot.getOperand(0).getType())
+                    .getElementTypeBitWidth() /
+                8;
+            needsWiden = inBytes < 4;
+          }
+          double conversions =
+              needsWiden ? double(g->k) * (columns + double(t[0]) / t[3]) : 0.;
+          auto tail = g->m % t[0];
+          double fringe =
+              tail ? (tail - 1) * columns * g->k /
+                         std::max(1., std::ceil(double(g->m) / t[0]))
+                   : 0.;
+          auto colTail = g->n % t[1];
+          if (colTail) {
+            double effMr = double(std::min<int64_t>(g->m, t[0]));
+            double colVecs = std::ceil(double(colTail) / t[3]);
+            fringe +=
+                ((effMr - 1.) * colVecs + effMr * std::max(0., colVecs - 1.)) *
+                kSteps / std::max(1., std::ceil(double(g->n) / t[1]));
+          }
+          conversions += fringe;
+          e.terms["l1_panel_loads"] = {l1Loads, "instruction"};
+          e.terms["tail_rhs_reloads"] = {fringe, "instruction"};
+          e.terms["broadcast_and_widen"] = {conversions, "instruction"};
+          auto read = intentdsl::quantity(ctx, "read_1_private_bw", "B/ns"),
+               write = intentdsl::quantity(ctx, "write_1_private_bw", "B/ns"),
+               rate = intentdsl::quantity(ctx, "vector", "FLOP/ns");
+          if (read && write && rate) {
+            auto workers =
+                ctx.target.services.get<intentdsl::cpu::RowMachine>()->workers;
+            e.timeNs = (spill / 2) * workers * (1 / *read + 1 / *write) +
+                       ((l1Loads * 0.5 + conversions) * widths) / *rate;
+          }
+          return e;
+        }});
+
+  u.costModels.push_back(
+      {"brgemm-tile", "levels/execution/cpu::matrix-partition", "1",
+        [](mlir::Operation *op, const intentdsl::compiler::StructuralCandidate &c,
+           intentdsl::compiler::CostContext &ctx)
+            -> llvm::Expected<intentdsl::compiler::CostEstimate> {
+          const auto t = mlir::cast<mlir::DenseI64ArrayAttr>(c.value);
+          auto *caps = ctx.target.services.get<intentdsl::cpu::MatrixMachine>();
+          const auto &impl = caps->contracts[t[5]];
+          auto &dot = intentdsl::cpu::calculation(*op);
+          auto g = intentdsl::kir::contractionShape(
+              dot, op->getOperand(0),
+              *ctx.target.services.get<intentdsl::CallFacts>());
+          if (!g)
+            return g.takeError();
+          intentdsl::compiler::CostEstimate e;
+          e.scope = "one output task";
+          auto read = intentdsl::quantity(ctx, "read_1_private_bw", "B/ns"),
+               write = intentdsl::quantity(ctx, "write_1_private_bw", "B/ns"),
+               rate = intentdsl::quantity(ctx, "vector", "FLOP/ns"),
+               launch = intentdsl::quantity(ctx, "launch", "ns"),
+               sync = intentdsl::quantity(ctx, "sync", "ns");
+          auto workers =
+              ctx.target.services.get<intentdsl::cpu::RowMachine>()->workers;
+          double jobs = std::ceil(double(g->m) / t[0]) *
+                        std::ceil(double(g->n) / t[1]) * g->batches;
+          double waves = std::max(1., std::ceil(jobs / workers));
+          double planNs = sync ? *sync * 1.5 : 1000.;
+          double ffiCallNs = sync ? *sync * 0.15 : 100.;
+          double amxEnterLeaveNs =
+              (launch ? *launch * 4.0 : 11000.) +
+              (sync ? *sync * 2.0 : 1400.);
+
+          if (impl.dtype == "s8" || impl.dtype == "bf16") {
+            bool amx = impl.dtype == "s8"
+                           ? (ctx.target.features.count("amx_int8") > 0)
+                           : (ctx.target.features.count("amx_bf16") > 0);
+            e.bottleneck = amx ? "AMX tile unit and context transition"
+                               : "VNNI/BF16 JIT microkernel";
+            double columns = std::ceil(double(t[1]) / t[3]);
+            double tileBytes = double(t[0]) * t[1] * 4.;
+            double amxCtx = amx ? amxEnterLeaveNs : planNs;
+            e.terms["tile_buffer_bytes"] = {tileBytes, "B"};
+            e.terms["ukernel_setup_ns"] = {amxCtx / waves + ffiCallNs, "ns"};
+            if (read && write && rate) {
+              double widths = workers * t[3];
+              e.timeNs = amxCtx / waves + ffiCallNs +
+                         tileBytes * workers * (1. / *read + 1. / *write) +
+                         (double(t[0]) * columns * widths) / *rate;
+            }
+            return e;
+          }
+
+          e.bottleneck = "JIT AVX-512 BRGeMM microkernel";
+          double columns = std::ceil(double(t[1]) / t[3]);
+          double live = std::min<double>(t[3] == 16 ? 32 : 16,
+                                         t[0] * columns + columns + 2);
+          double spill = 0.;
+          double aCacheLines = double(t[0]) / double(t[3]);
+          double l1Loads = double(g->k) * (aCacheLines + columns);
+          double inTileConvert = 0.;
+          if (impl.dtype == "f16" &&
+              !ctx.target.features.count("amx_fp16")) {
+            inTileConvert = double(g->k) * (t[0] + columns);
+          }
+          double tileBytes = double(t[0]) * t[1] * 4.;
+          e.terms["live_vectors"] = {live, "count"};
+          e.terms["spill_bytes_per_task"] = {spill, "B"};
+          e.terms["l1_panel_loads"] = {l1Loads, "instruction"};
+          e.terms["in_tile_f16_widen"] = {inTileConvert, "instruction"};
+          e.terms["tile_buffer_bytes"] = {tileBytes, "B"};
+          e.terms["ukernel_setup_ns"] = {planNs / waves + ffiCallNs, "ns"};
+          if (read && write && rate) {
+            double widths = workers * t[3];
+            e.timeNs = planNs / waves + ffiCallNs +
+                       (tileBytes / 2.) * workers *
+                           (1. / *read + 1. / *write) +
+                       ((l1Loads * 0.5 + inTileConvert) * widths) / *rate;
+          }
+          return e;
+        }});
+
+  u.costModels.push_back(
+      {"member-primitive", "levels/execution/cpu::ordered-owners", "1",
+        [](mlir::Operation *op, const intentdsl::compiler::StructuralCandidate &,
+           intentdsl::compiler::CostContext &ctx) -> llvm::Expected<intentdsl::compiler::CostEstimate> {
+          auto *machine = ctx.target.services.get<intentdsl::cpu::RowMachine>();
+          auto kind = op->getName().stripDialect();
+          double lanes = std::max(1., machine ? machine->vectorBits / 32. : 1.);
+          double issue = kind == "reduce_sum_16x16" ? 15. :
+                         kind == "uniform" ? 80. : 20.;
+          intentdsl::compiler::CostEstimate estimate;
+          estimate.scope = "one SIMD primitive";
+          estimate.bottleneck = "vector issue";
+          estimate.terms["vector_instructions"] = {issue, "instruction"};
+          if (auto rate = intentdsl::quantity(ctx, "vector", "FLOP/ns"))
+            estimate.timeNs = issue * lanes / *rate;
+          return estimate;
+        }});
+}
+} // namespace intentdsl::mojo_pipeline

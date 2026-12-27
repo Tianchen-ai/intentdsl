@@ -1,0 +1,13 @@
+#include "intentdsl/Compiler/Resources.h"
+
+namespace intentdsl::compiler {
+llvm::StringRef runtimeSource(llvm::StringRef name) {
+@KERNELS@
+  return {};
+}
+
+llvm::StringRef calibration(llvm::StringRef backend, llvm::StringRef profile) {
+@PROFILES@
+  return {};
+}
+} // namespace intentdsl::compiler

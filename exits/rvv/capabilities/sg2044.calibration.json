@@ -1,0 +1,857 @@
+{
+  "version": "4",
+  "facts": {
+    "write_1_private_bw": {
+      "value": 19.0685895,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/write_1_private_bw",
+        "error": "range [17.372, 20.1417], n=8"
+      }
+    },
+    "read_1_private_bw": {
+      "value": 36.9869183,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/read_1_private_bw",
+        "error": "range [35.4968, 37.9095], n=8"
+      }
+    },
+    "write_16_private_bw": {
+      "value": 4.638087325,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/write_16_private_bw",
+        "error": "range [4.38075, 4.73527], n=8"
+      }
+    },
+    "read_16_private_bw": {
+      "value": 8.121027125,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/read_16_private_bw",
+        "error": "range [7.78335, 8.40205], n=8"
+      }
+    },
+    "write_1_mid_bw": {
+      "value": 12.436870579999999,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/write_1_mid_bw",
+        "error": "range [5.5672, 19.3283], n=8"
+      }
+    },
+    "read_1_mid_bw": {
+      "value": 18.75913815,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/read_1_mid_bw",
+        "error": "range [18.0304, 18.8613], n=8"
+      }
+    },
+    "write_16_mid_bw": {
+      "value": 1.003115315,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/write_16_mid_bw",
+        "error": "range [0.981753, 1.00331], n=8"
+      }
+    },
+    "read_16_mid_bw": {
+      "value": 1.29178387,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/read_16_mid_bw",
+        "error": "range [1.27571, 1.29421], n=8"
+      }
+    },
+    "write_1_shared_bw": {
+      "value": 3.1504103900000002,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/write_1_shared_bw",
+        "error": "range [2.99865, 3.31351], n=8"
+      }
+    },
+    "read_1_shared_bw": {
+      "value": 7.9205941200000005,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/read_1_shared_bw",
+        "error": "range [6.41318, 9.27426], n=8"
+      }
+    },
+    "write_16_shared_bw": {
+      "value": 0.1663709665,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/write_16_shared_bw",
+        "error": "range [0.162394, 0.171579], n=8"
+      }
+    },
+    "read_16_shared_bw": {
+      "value": 0.407085534,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/read_16_shared_bw",
+        "error": "range [0.295475, 0.529309], n=8"
+      }
+    },
+    "write_1_dram_bw": {
+      "value": 3.0413904499999997,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/write_1_dram_bw",
+        "error": "range [3.03418, 3.05619], n=8"
+      }
+    },
+    "read_1_dram_bw": {
+      "value": 6.597944695000001,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/read_1_dram_bw",
+        "error": "range [6.25965, 6.92455], n=8"
+      }
+    },
+    "write_16_dram_bw": {
+      "value": 0.153927009,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/write_16_dram_bw",
+        "error": "range [0.15339, 0.154449], n=8"
+      }
+    },
+    "read_16_dram_bw": {
+      "value": 0.2910873265,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/read_16_dram_bw",
+        "error": "range [0.274486, 0.307672], n=8"
+      }
+    },
+    "copy_gather_1_bw": {
+      "value": 1.4758497799999999,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/copy_gather_1_bw",
+        "error": "range [1.46651, 1.47865], n=8"
+      }
+    },
+    "copy_scatter_1_bw": {
+      "value": 0.7371575685,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/copy_scatter_1_bw",
+        "error": "range [0.735947, 0.737979], n=8"
+      }
+    },
+    "copy_gather_16_bw": {
+      "value": 0.4473000345,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/copy_gather_16_bw",
+        "error": "range [0.387715, 0.517481], n=8"
+      }
+    },
+    "copy_scatter_16_bw": {
+      "value": 0.03658683985,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/copy_scatter_16_bw",
+        "error": "range [0.0363082, 0.0368466], n=8"
+      }
+    },
+    "copy_gather_256_bw": {
+      "value": 0.1117688,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/copy_gather_256_bw",
+        "error": "range [0.104425, 0.116269], n=8"
+      }
+    },
+    "copy_scatter_256_bw": {
+      "value": 0.1060178645,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/copy_scatter_256_bw",
+        "error": "range [0.104856, 0.107143], n=8"
+      }
+    },
+    "launch": {
+      "value": 2850.0,
+      "unit": "ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/launch",
+        "error": "range [2540, 3260], n=8"
+      }
+    },
+    "sync": {
+      "value": 384.16,
+      "unit": "ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/sync",
+        "error": "range [383.9, 419.88], n=8"
+      }
+    },
+    "vector": {
+      "value": 8.149501650000001,
+      "unit": "FLOP/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/vector",
+        "error": "range [7.97624, 8.15219], n=8"
+      }
+    },
+    "read_1": {
+      "value": 6.597944695000001,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/read_1",
+        "error": "range [6.25965, 6.92455], n=8"
+      }
+    },
+    "read_16": {
+      "value": 0.2910873265,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/read_16",
+        "error": "range [0.274486, 0.307672], n=8"
+      }
+    },
+    "write_1": {
+      "value": 3.0413904499999997,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/write_1",
+        "error": "range [3.03418, 3.05619], n=8"
+      }
+    },
+    "write_16": {
+      "value": 0.153927009,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/write_16",
+        "error": "range [0.15339, 0.154449], n=8"
+      }
+    },
+    "panel_gather_32_bw": {
+      "value": 0.177136031,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/panel_gather_32_bw",
+        "error": "range [0.137317, 0.21562], n=8"
+      }
+    },
+    "panel_scatter_32_bw": {
+      "value": 0.1725606795,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/panel_scatter_32_bw",
+        "error": "range [0.150921, 0.195156], n=8"
+      }
+    },
+    "panel_gather_128_bw": {
+      "value": 0.15610865899999998,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/panel_gather_128_bw",
+        "error": "range [0.151964, 0.156896], n=8"
+      }
+    },
+    "panel_scatter_128_bw": {
+      "value": 0.1669235775,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/panel_scatter_128_bw",
+        "error": "range [0.156605, 0.183084], n=8"
+      }
+    },
+    "panel_gather_512_bw": {
+      "value": 0.160719056,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/panel_gather_512_bw",
+        "error": "range [0.157472, 0.161875], n=8"
+      }
+    },
+    "panel_scatter_512_bw": {
+      "value": 0.14415692549999998,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/panel_scatter_512_bw",
+        "error": "range [0.140851, 0.148254], n=8"
+      }
+    },
+    "span_gather_31_32_bw": {
+      "value": 1.446006795,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_31_32_bw",
+        "error": "range [1.37267, 1.5118], n=8"
+      }
+    },
+    "span_scatter_31_32_bw": {
+      "value": 0.884557827,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_31_32_bw",
+        "error": "range [0.879422, 0.888984], n=8"
+      }
+    },
+    "span_gather_31_256_bw": {
+      "value": 1.5557422349999999,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_31_256_bw",
+        "error": "range [1.51962, 1.56184], n=8"
+      }
+    },
+    "span_scatter_31_256_bw": {
+      "value": 0.9661292065,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_31_256_bw",
+        "error": "range [0.921281, 0.973878], n=8"
+      }
+    },
+    "span_gather_31_1024_bw": {
+      "value": 0.7499490369999999,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_31_1024_bw",
+        "error": "range [0.598672, 0.764694], n=8"
+      }
+    },
+    "span_scatter_31_1024_bw": {
+      "value": 0.5862441709999999,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_31_1024_bw",
+        "error": "range [0.570446, 0.589132], n=8"
+      }
+    },
+    "span_gather_32_32_bw": {
+      "value": 1.47484157,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_32_32_bw",
+        "error": "range [1.41541, 1.49313], n=8"
+      }
+    },
+    "span_scatter_32_32_bw": {
+      "value": 1.02066042,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_32_32_bw",
+        "error": "range [1.01184, 1.02609], n=8"
+      }
+    },
+    "span_gather_32_256_bw": {
+      "value": 1.582373035,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_32_256_bw",
+        "error": "range [1.47321, 1.5883], n=8"
+      }
+    },
+    "span_scatter_32_256_bw": {
+      "value": 0.986831734,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_32_256_bw",
+        "error": "range [0.959281, 0.993012], n=8"
+      }
+    },
+    "span_gather_32_1024_bw": {
+      "value": 0.7438643975,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_32_1024_bw",
+        "error": "range [0.734322, 0.753896], n=8"
+      }
+    },
+    "span_scatter_32_1024_bw": {
+      "value": 0.5762347155,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_32_1024_bw",
+        "error": "range [0.574001, 0.578361], n=8"
+      }
+    },
+    "span_gather_127_32_bw": {
+      "value": 0.9286200765,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_127_32_bw",
+        "error": "range [0.918289, 0.932197], n=8"
+      }
+    },
+    "span_scatter_127_32_bw": {
+      "value": 0.6558376914999999,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_127_32_bw",
+        "error": "range [0.651949, 0.658767], n=8"
+      }
+    },
+    "span_gather_127_256_bw": {
+      "value": 0.829122871,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_127_256_bw",
+        "error": "range [0.822603, 0.83346], n=8"
+      }
+    },
+    "span_scatter_127_256_bw": {
+      "value": 0.6274741445,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_127_256_bw",
+        "error": "range [0.60843, 0.628643], n=8"
+      }
+    },
+    "span_gather_127_1024_bw": {
+      "value": 0.556777799,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_127_1024_bw",
+        "error": "range [0.551816, 0.563008], n=8"
+      }
+    },
+    "span_scatter_127_1024_bw": {
+      "value": 0.4643332255,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_127_1024_bw",
+        "error": "range [0.454238, 0.465928], n=8"
+      }
+    },
+    "span_gather_128_32_bw": {
+      "value": 1.29043182,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_128_32_bw",
+        "error": "range [1.26503, 1.29894], n=8"
+      }
+    },
+    "span_scatter_128_32_bw": {
+      "value": 0.994256325,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_128_32_bw",
+        "error": "range [0.980225, 1.00096], n=8"
+      }
+    },
+    "span_gather_128_256_bw": {
+      "value": 0.5074158049999999,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_128_256_bw",
+        "error": "range [0.500798, 0.513611], n=8"
+      }
+    },
+    "span_scatter_128_256_bw": {
+      "value": 0.481349665,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_128_256_bw",
+        "error": "range [0.475291, 0.488598], n=8"
+      }
+    },
+    "span_gather_128_1024_bw": {
+      "value": 0.33261499699999997,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_128_1024_bw",
+        "error": "range [0.326138, 0.336319], n=8"
+      }
+    },
+    "span_scatter_128_1024_bw": {
+      "value": 0.325682364,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_128_1024_bw",
+        "error": "range [0.324629, 0.330484], n=8"
+      }
+    },
+    "span_gather_511_32_bw": {
+      "value": 0.8236453915,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_511_32_bw",
+        "error": "range [0.820626, 0.828129], n=8"
+      }
+    },
+    "span_scatter_511_32_bw": {
+      "value": 0.540796015,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_511_32_bw",
+        "error": "range [0.534337, 0.543115], n=8"
+      }
+    },
+    "span_gather_511_256_bw": {
+      "value": 0.7145150825,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_511_256_bw",
+        "error": "range [0.691443, 0.717615], n=8"
+      }
+    },
+    "span_scatter_511_256_bw": {
+      "value": 0.49249840050000004,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_511_256_bw",
+        "error": "range [0.48852, 0.492999], n=8"
+      }
+    },
+    "span_gather_511_1024_bw": {
+      "value": 0.6034241515,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_511_1024_bw",
+        "error": "range [0.588776, 0.60595], n=8"
+      }
+    },
+    "span_scatter_511_1024_bw": {
+      "value": 0.3860658895,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_511_1024_bw",
+        "error": "range [0.385014, 0.386509], n=8"
+      }
+    },
+    "span_gather_512_32_bw": {
+      "value": 1.100580925,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_512_32_bw",
+        "error": "range [1.0834, 1.11503], n=8"
+      }
+    },
+    "span_scatter_512_32_bw": {
+      "value": 0.758530964,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_512_32_bw",
+        "error": "range [0.745887, 0.75982], n=8"
+      }
+    },
+    "span_gather_512_256_bw": {
+      "value": 0.353613138,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_512_256_bw",
+        "error": "range [0.350419, 0.355881], n=8"
+      }
+    },
+    "span_scatter_512_256_bw": {
+      "value": 0.3142959675,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_512_256_bw",
+        "error": "range [0.310393, 0.319303], n=8"
+      }
+    },
+    "span_gather_512_1024_bw": {
+      "value": 0.357800005,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_gather_512_1024_bw",
+        "error": "range [0.355866, 0.359466], n=8"
+      }
+    },
+    "span_scatter_512_1024_bw": {
+      "value": 0.3149517205,
+      "unit": "B/ns",
+      "source": {
+        "device": "0x5b7/0x80000000090c0d00",
+        "isa": "riscv64 -march=rv64gcv -mabi=lp64d",
+        "toolchain": "gcc (GCC) 15.2.0",
+        "conditions": "affinity=[48], threads=1, FP32; private 16 KiB, mid 512 KiB, shared 16 MiB, DRAM 256 MiB; paired copy uses binary16 32 MiB sparse footprint; unmanaged clocks; last level cache 67108864 bytes",
+        "benchmark": "intent_bench.calibration/span_scatter_512_1024_bw",
+        "error": "range [0.311408, 0.319063], n=8"
+      }
+    }
+  }
+}

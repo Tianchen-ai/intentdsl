@@ -1,0 +1,1024 @@
+#include "Combine.h"
+#include "BoundExtent.h"
+#include "OwnerAssembly.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Verifier.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "llvm/ADT/StringSwitch.h"
+namespace intentdsl::kir {
+using namespace mlir;
+namespace {
+bool is(Operation *op, StringRef n) {
+  return op && op->getName().getStringRef() == n;
+}
+bool map(Value v, StringRef code) {
+  auto *op = v.getDefiningOp();
+  return is(op, "kir.map") && op->getAttrOfType<StringAttr>("opcode") == code &&
+         !op->hasAttr("fastmath") && !op->hasAttr("denormal-fp-math") &&
+         !op->hasAttr("saturate");
+}
+Value uncast(Value v) {
+  while (map(v, "cast") &&
+         v.getType() == v.getDefiningOp()->getOperand(0).getType())
+    v = v.getDefiningOp()->getOperand(0);
+  return v;
+}
+IntegerAttr integer(Value v) {
+  auto *op = uncast(v).getDefiningOp();
+  return is(op, "kir.constant") ? op->getAttrOfType<IntegerAttr>("value")
+                                : IntegerAttr{};
+}
+bool literal(Value v, int64_t n) {
+  auto a = integer(v);
+  return a && a.getInt() == n;
+}
+bool axisIs(Operation *op, unsigned axis) {
+  auto a = op->getAttrOfType<IntegerAttr>("axis");
+  return a && a.getInt() == axis;
+}
+StringRef combine(Region &region) {
+  auto &b = region.front();
+  auto *op = binaryCombine(b);
+  if (!permitsReassociatedCombine(op))
+    return {};
+  return op->getAttrOfType<StringAttr>("opcode").getValue();
+}
+bool identity(Value v, StringRef code) {
+  auto *p = uncast(v).getDefiningOp();
+  if (is(p, "kir.full"))
+    p = p->getOperand(0).getDefiningOp();
+  if (code == "maximum_num" && p && map(p->getResult(0), "negate")) {
+    auto *constant = p->getOperand(0).getDefiningOp();
+    auto value = is(constant, "kir.constant") ? constant->getAttrOfType<FloatAttr>("value")
+                                               : FloatAttr{};
+    return value && value.getValue().isInfinity() && !value.getValue().isNegative();
+  }
+  auto attr = is(p, "kir.constant") ? p->getAttrOfType<FloatAttr>("value")
+                                    : FloatAttr{};
+  if (!attr)
+    return code == "add" && v.getType().isInteger(32) && literal(v, 0);
+  auto f = attr.getValue();
+  return (code == "add" && f.isZero() && !f.isNegative()) ||
+         (code == "maximum_num" && f.isInfinity() && f.isNegative());
+}
+StringRef reduction(Operation *op, unsigned axis = 1) {
+  if (!is(op, "kir.reduce") || !axisIs(op, axis))
+    return {};
+  auto code = combine(op->getRegion(0));
+  return identity(op->getOperand(1), code) ? code : StringRef{};
+}
+
+} // namespace
+
+// The value extrema and the number-only monoid have different NaN rules.
+// Verify that both selectors forward the corresponding operand, with the
+// earlier member taking priority over the later one. Any custom tie break
+// or modified payload remains in the source reduction.
+StringRef propagatingExtreme(Operation *op, unsigned axis) {
+  if (!is(op, "kir.reduce") || !axisIs(op, axis) ||
+      !getElementTypeOrSelf(op->getResult(0)).isF32())
+    return {};
+  auto *seed = op->getOperand(1).getDefiningOp();
+  auto attr = is(seed, "kir.constant") ? seed->getAttrOfType<FloatAttr>("value") : FloatAttr{};
+  if (!attr || !attr.getValue().isInfinity())
+    return {};
+  StringRef code = attr.getValue().isNegative() ? "maximum" : "minimum";
+  auto &body = op->getRegion(0).front();
+  if (body.getNumArguments() != 2 || body.back().getNumOperands() != 1 ||
+      llvm::any_of(body.without_terminator(), [](Operation &op) {
+        return op.getNumRegions() || !isMemoryEffectFree(&op);
+      }))
+    return {};
+  Value value = body.back().getOperand(0);
+  for (auto arg : body.getArguments()) {
+    if (!map(value, "select"))
+      return {};
+    auto select = value.getDefiningOp()->getOperands();
+    if (select.size() != 3 || select[1] != arg || !map(select[0], "isnan") ||
+        select[0].getDefiningOp()->getOperand(0) != arg)
+      return {};
+    value = select[2];
+  }
+  if (!map(value, code) ||
+      !llvm::equal(value.getDefiningOp()->getOperands(), body.getArguments()))
+    return {};
+  return code;
+}
+namespace {
+// A segmented fold is interchangeable with a row reduction only when the
+// summary and the merge implement the same monoid over the unmodified input.
+StringRef rowReduction(Operation *op, unsigned axis) {
+  if (auto code = reduction(op, axis); !code.empty())
+    return code;
+  if (!is(op, "kir.region_fold") || op->getNumOperands() != 2 || axis != 1 ||
+      !axisIs(op, axis))
+    return {};
+  auto code = combine(op->getRegion(1));
+  if (!identity(op->getOperand(1), code))
+    return {};
+  auto &bb = op->getRegion(0).front();
+  auto *summary = bb.back().getOperand(0).getDefiningOp();
+  if (reduction(summary) != code)
+    return {};
+  auto v = summary->getOperand(0);
+  if (auto *cast = v.getDefiningOp();
+      is(cast, "kir.map") &&
+      cast->getAttrOfType<StringAttr>("opcode") == "cast" &&
+      v.getType() == cast->getOperand(0).getType())
+    v = cast->getOperand(0);
+  return v == bb.getArgument(0) ? code : StringRef{};
+}
+bool unitRange(Operation *op) {
+  return is(op, "kir.domain") && literal(op->getOperand(0), 0) &&
+         literal(op->getOperand(2), 1);
+}
+
+bool isIV(Value v, Value iv) {
+  if (v == iv)
+    return true;
+  // Python normalizes negative subscripts. The induction variable of our
+  // proven [0, extent) domain is nonnegative, so only the false arm is live.
+  if (!map(v, "select"))
+    return false;
+  auto args = v.getDefiningOp()->getOperands();
+  return args[2] == iv && map(args[0], "lt") &&
+         args[0].getDefiningOp()->getOperand(0) == iv &&
+         literal(args[0].getDefiningOp()->getOperand(1), 0);
+}
+
+struct RowProjection {
+  func::FuncOp fn;
+  llvm::json::Array &abi;
+  BlockArgument domain;
+  unsigned ownerAxis;
+  Value iv, row;
+  OpBuilder b;
+  DenseMap<std::pair<Value, unsigned>, Value> cache{};
+  DenseSet<Value> owners, broadcasts, written;
+  bool collective = false;
+  bool binary64Rows = false;
+  bool indexedExtrema = false;
+
+  llvm::json::Object &desc(Value a) {
+    return *abi[cast<BlockArgument>(a).getArgNumber()].getAsObject();
+  }
+  llvm::json::Array &dims(Value a) { return *desc(a).getArray("dims"); }
+  bool arg(Value a) { return llvm::is_contained(fn.getArguments(), a); }
+  Type vector(Type t) {
+    return RankedTensorType::get({ShapedType::kDynamic},
+                                 getElementTypeOrSelf(t));
+  }
+  template <typename Op>
+  Op emit(Operation *source, ValueRange args, TypeRange types,
+          ArrayRef<NamedAttribute> attrs = {}) {
+    return b.create<Op>(source->getLoc(), types, args, attrs);
+  }
+  Map emitMap(Operation *source, StringRef opcode, ValueRange args, Type type) {
+    auto map = b.create<Map>(source->getLoc(), type, args, opcode);
+    map->setAttr("kir.member_projection", b.getUnitAttr());
+    return map;
+  }
+  Value constant(Operation *src, Type type, TypedAttr value) {
+    return b.create<arith::ConstantOp>(src->getLoc(), type, value);
+  }
+  void reassociate(Operation *r) {
+    r->setAttr("fastmath", arith::FastMathFlagsAttr::get(
+                               fn.getContext(), arith::FastMathFlags::reassoc));
+  }
+  bool extent(Value n, unsigned axis) {
+    auto *op = n.getDefiningOp();
+    if (is(op, "kir.dim") && arg(op->getOperand(0))) {
+      auto d = op->getAttrOfType<IntegerAttr>("axis").getInt();
+      return dims(op->getOperand(0))[d] == dims(domain)[axis];
+    }
+    auto size = dims(domain)[axis].getAsInteger();
+    return size && literal(n, *size);
+  }
+  bool members(Value v) {
+    auto *indices = v.getDefiningOp();
+    if (!is(indices, "kir.indices"))
+      return false;
+    auto *range = indices->getOperand(0).getDefiningOp();
+    return unitRange(range) && extent(range->getOperand(1), 1 - ownerAxis);
+  }
+  Value project(Value v, bool scalar = false) {
+    auto key = std::make_pair(v, unsigned(scalar));
+    if (Value found = cache.lookup(key))
+      return found;
+    if (auto x = expression(v, scalar))
+      return cache[key] = x;
+    return {};
+  }
+  Value expression(Value v, bool scalar) {
+    auto *op = v.getDefiningOp();
+    auto elem = getElementTypeOrSelf(v);
+    if (!op)
+      return arg(v) && !isa<MemRefType>(v.getType()) ? v : Value();
+    if (is(op, "kir.constant") && !elem.isIndex())
+      return constant(op, v.getType(), cast<TypedAttr>(op->getAttr("value")));
+    if (is(op, "kir.view_load")) {
+      Value a = op->getOperand(0);
+      if (!arg(a) || desc(a).getString("direction") == "Out" ||
+          written.contains(a))
+        return {};
+      auto layout = op->getAttrOfType<StringAttr>("layout");
+      if (dims(a) == dims(domain) &&
+          ((!iv && layout == "aa") ||
+           (iv && layout == (ownerAxis ? "ai" : "ia") &&
+            isIV(op->getOperand(1), iv))))
+        return emit<MemberRead>(op, {a, row}, vector(a.getType()))->getResult(0);
+      if (dims(a).size() != 1)
+        return {};
+      if (dims(domain).size() == 1 && layout == "a" && dims(a) == dims(domain))
+        return emit<MemberRead>(op, {a, row}, vector(a.getType()))->getResult(0);
+      if (dims(domain).size() != 2)
+        return {};
+      bool ownerView = !iv && ((layout == "an" && ownerAxis == 0) ||
+                               (layout == "a" && (scalar || ownerAxis == 1)));
+      if (dims(a)[0] == dims(domain)[ownerAxis] &&
+          ((layout == "i" && iv && isIV(op->getOperand(1), iv)) || ownerView)) {
+        if (broadcasts.contains(a))
+          return {};
+        owners.insert(a);
+        return emit<OwnerRead>(op, {a, row}, elem)->getResult(0);
+      }
+      bool memberView = (layout == "a" && (iv || ownerAxis == 0)) ||
+                        (!iv && ownerAxis == 1 && layout == "an");
+      if (memberView && !scalar && dims(a)[0] == dims(domain)[1 - ownerAxis]) {
+        if (owners.contains(a))
+          return {};
+        broadcasts.insert(a);
+        return emit<MemberRead>(op, a, vector(elem))->getResult(0);
+      }
+      return {};
+    }
+    if (is(op, "kir.philox_uniform") && iv && ownerAxis == 0 &&
+        arg(op->getOperand(0))) {
+      Value counter = op->getOperand(1);
+      if (!map(counter, "cast") ||
+          !getElementTypeOrSelf(counter).isUnsignedInteger(64))
+        return {};
+      Value linear = counter.getDefiningOp()->getOperand(0);
+      if (!map(linear, "add"))
+        return {};
+      Value offset = linear.getDefiningOp()->getOperand(0);
+      if (!members(linear.getDefiningOp()->getOperand(1)) ||
+          !map(offset, "mul") || offset.getDefiningOp()->getOperand(0) != iv ||
+          !extent(offset.getDefiningOp()->getOperand(1), 1))
+        return {};
+      auto ord = emit<MemberOrdinal>(op, {domain, row}, vector(counter.getType()))
+                     ->getResult(0);
+      return emit<MemberUniform>(op, {op->getOperand(0), ord}, vector(elem))
+          ->getResult(0);
+    }
+    auto tensor = dyn_cast<RankedTensorType>(v.getType());
+    if (is(op, "kir.scan") && tensor &&
+        ((iv || dims(domain).size() == 1)
+             ? tensor.getRank() == 1 && axisIs(op, 0)
+             : tensor.getRank() == 2 && axisIs(op, 1 - ownerAxis)) &&
+        op->getAttrOfType<BoolAttr>("inclusive").getValue() &&
+        !op->getAttrOfType<BoolAttr>("reverse").getValue() &&
+        combine(op->getRegion(0)) == "add" &&
+        identity(op->getOperand(1), "add") &&
+        (elem.isF32() || elem.isInteger(32))) {
+      if (auto x = project(op->getOperand(0));
+          x && x.getType() == vector(elem)) {
+        collective = true;
+        auto scan = emit<MemberScan>(op, x, x.getType());
+        if (auto *comb = binaryCombine(op->getRegion(0).front()))
+          for (auto attr : {"fastmath", "denormal-fp-math"})
+            if (comb->hasAttr(attr))
+              scan->setAttr(attr, comb->getAttr(attr));
+        // selectRowReductions excludes strict/source traversal and combine()
+        // checked the local arithmetic contract. Carry this permission on
+        // the scan itself, not on its result conversion. Every prefix still
+        // refers to the original contiguous interval; this is no license to
+        // permute the inputs or feed a narrowed publication back as state.
+        if (elem.isF32())
+          addFastMathFlags(scan, arith::FastMathFlags::reassoc);
+        return scan->getResult(0);
+      }
+      return {};
+    }
+    if (!iv && dims(domain).size() == 1 &&
+        reduction(op, 0) == "add" && elem.isInteger(32)) {
+      auto *load = op->getOperand(0).getDefiningOp();
+      if (!is(load, "kir.view_load") ||
+          load->getAttrOfType<StringAttr>("layout") != "aa")
+        return {};
+      auto a = load->getOperand(0);
+      if (!arg(a) || desc(a).getString("direction") != "In" ||
+          dims(a).size() != 2 || dims(a)[1] != dims(domain)[0])
+        return {};
+      collective = true;
+      return emit<MemberColumnSum>(op, {a, row}, vector(elem))->getResult(0);
+    }
+    if (indexedExtrema && (iv || scalar)) {
+      if (auto kind = propagatingExtreme(op, iv ? 0 : 1 - ownerAxis); !kind.empty()) {
+        auto x = project(op->getOperand(0));
+        if (!x || x.getType() != vector(elem))
+          return {};
+        collective = true;
+        return kind == "maximum" ? emit<MemberMaximum>(op, x, elem)->getResult(0)
+                                 : emit<MemberMinimum>(op, x, elem)->getResult(0);
+      }
+    }
+    if (auto code = rowReduction(op, iv ? 0 : 1 - ownerAxis);
+        !code.empty() && (iv || scalar)) {
+      auto x = project(op->getOperand(0));
+      bool narrowPeak = code == "maximum_num" && (elem.isF16() || elem.isBF16());
+      if (!x || x.getType() != vector(elem) ||
+          !(narrowPeak || elem.isF32() || (binary64Rows && elem.isF64())))
+        return {};
+      Type acc = narrowPeak ? Type(b.getF32Type()) : elem;
+      if (narrowPeak)
+        x = emitMap(op, "cast", x, vector(acc))->getResult(0);
+      Operation *fold = code == "add"
+                            ? emit<MemberSum>(op, x, acc).getOperation()
+                            : emit<MemberMaxNum>(op, x, acc).getOperation();
+      reassociate(fold);
+      collective = true;
+      return narrowPeak ? emitMap(op, "cast", fold->getResults(), elem)->getResult(0)
+                        : fold->getResult(0);
+    }
+    if (!iv && is(op, "kir.slice") &&
+        op->getAttrOfType<StringAttr>("layout") == "an")
+      return project(op->getOperand(0), ownerAxis == 0);
+    if (is(op, "kir.project"))
+      return projectField(op);
+    if (!is(op, "kir.map") || op->hasAttr("saturate"))
+      return {};
+    if (uncast(v) != v)
+      return project(uncast(v), scalar);
+    auto code = op->getAttrOfType<StringAttr>("opcode").getValue();
+    // ceildiv(x, 2^k) * 2^k is round-up modulo the i32 word width,
+    // including for negative inputs. Prove the divisor and factor agree.
+    if (code == "mul" && elem.isSignlessInteger(32)) {
+      Value q = op->getOperand(0);
+      auto factor = integer(op->getOperand(1));
+      if (map(q, "ceildiv") && factor && factor.getInt() > 0 &&
+          llvm::isPowerOf2_64(factor.getInt()) &&
+          integer(q.getDefiningOp()->getOperand(1)) == factor) {
+        auto x = project(q.getDefiningOp()->getOperand(0));
+        if (!x)
+          return {};
+        auto imm = [&](int64_t n) {
+          return constant(op, elem, b.getI32IntegerAttr(n));
+        };
+        auto plus = emitMap(op, "add", {x, imm(factor.getInt() - 1)}, x.getType())
+                        ->getResult(0);
+        return emitMap(op, "bit_and", {plus, imm(-factor.getInt())}, x.getType())
+            ->getResult(0);
+      }
+    }
+    bool supported = llvm::StringSwitch<bool>(code)
+                         .Cases("add", "sub", "mul", "exp", "rsqrt", "sqrt", true)
+                         .Cases("log", "exp2", true)
+                         .Cases("select", "maximum", "gt", "ne", "cast", true)
+                         .Cases("fdiv", "bit_and", "bit_xor", "shl", "shr", true)
+                         .Default(false);
+    if (!supported || !(elem.isF32() || (binary64Rows && elem.isF64()) || elem.isF16() || elem.isBF16() ||
+                          elem.isSignlessInteger(32) || elem.isInteger(1)))
+      return {};
+    SmallVector<Value> args;
+    for (Value a : op->getOperands()) {
+      Value x = project(a, scalar);
+      if (!x)
+        return {};
+      args.push_back(x);
+    }
+    Type t =
+        llvm::any_of(args,
+                     [](Value a) { return isa<RankedTensorType>(a.getType()); })
+            ? vector(elem)
+            : elem;
+    if (code == "ne" && !isa<RankedTensorType>(t))
+      return {};
+    auto out = emitMap(op, code, args, t);
+    for (auto attr : {"fastmath", "denormal-fp-math"})
+      if (op->hasAttr(attr))
+        out->setAttr(attr, op->getAttr(attr));
+    return out->getResult(0);
+  }
+  Value projectField(Operation *op);
+  bool compact(ArrayRef<Operation *> effects);
+  bool offsets(ArrayRef<Operation *> effects);
+  bool publish(Operation *s) {
+    auto a = s->getOperand(0);
+    if (!arg(a) || desc(a).getString("direction") == "In" ||
+        written.contains(a))
+      return false;
+    auto l = s->getAttrOfType<StringAttr>("layout");
+    bool owned = dims(a).size() == 1 && dims(domain).size() == 2;
+    if (owned ? dims(a)[0] != dims(domain)[ownerAxis] : dims(a) != dims(domain))
+      return false;
+    if (iv) {
+      if (l != (owned       ? "i"
+                : ownerAxis ? "ai"
+                            : "ia") ||
+          !isIV(s->getOperand(2), iv))
+        return false;
+    } else if (l != (dims(a).size() == 2 ? "aa" : "a"))
+      return false;
+    auto val = project(s->getOperand(1), owned);
+    auto ty = getElementTypeOrSelf(a);
+    if (!val || val.getType() != (owned ? ty : vector(ty)))
+      return false;
+    written.insert(a);
+    if (owned)
+      owners.insert(a);
+    if (owned)
+      b.create<OwnerWrite>(s->getLoc(), a, row, val);
+    else
+      b.create<MemberWrite>(s->getLoc(), a, row, val);
+    return true;
+  }
+
+  // The physical ABI uses a stride-zero view for member broadcasts. The
+  // affine maps preserve the original public arguments and the owning axis.
+  bool bindViews() {
+    if (owners.empty() && ownerAxis == 0)
+      return true;
+    auto shape = dims(domain);
+    for (auto a : fn.getArguments())
+      if (isa<MemRefType>(a.getType()) && !owners.contains(a) &&
+          !broadcasts.contains(a) && dims(a) != shape)
+        return false;
+    fn->setAttr("kir.public_abi", fn->getAttr("kir.abi"));
+    fn->setAttr("kir.owner_axis", b.getI64IntegerAttr(0));
+    auto slot = domain.getArgNumber();
+    fn->setAttr("kir.iteration",
+                b.getDenseI64ArrayAttr(
+                    {slot, ownerAxis, 1, 0, slot, 1 - ownerAxis, 1, 0}));
+    for (auto a : fn.getArguments()) {
+      auto i = a.getArgNumber();
+      fn.setArgAttr(i, "kir.source", b.getI64IntegerAttr(i));
+      auto mem = dyn_cast<MemRefType>(a.getType());
+      if (!mem)
+        continue;
+      auto layout = AffineMap::get(
+          2, 0,
+          {b.getAffineDimExpr(ownerAxis), b.getAffineDimExpr(1 - ownerAxis)},
+          fn.getContext());
+      if (owners.contains(a) || broadcasts.contains(a)) {
+        unsigned ax = owners.contains(a) ? 0 : 1;
+        layout = AffineMap::get(2, 0, b.getAffineDimExpr(ax));
+        if (owners.contains(a))
+          fn.setArgAttr(i, "kir.owner_projection", b.getUnitAttr());
+        else {
+          for (auto &use : a.getUses())
+            if (isa<MemberRead>(use.getOwner()))
+              use.getOwner()->insertOperands(1, row);
+        }
+      }
+      if (!owners.contains(a)) {
+        desc(a)["dims"] =
+            llvm::json::Array{shape[ownerAxis], shape[1 - ownerAxis]};
+        auto dyn = ShapedType::kDynamic;
+        a.setType(MemRefType::get(
+            {dyn, dyn}, mem.getElementType(),
+            StridedLayoutAttr::get(fn.getContext(), dyn, {dyn, dyn})));
+      }
+      fn.setArgAttr(i, "kir.indexing", AffineMapAttr::get(layout));
+    }
+    fn.setType(b.getFunctionType(fn.front().getArgumentTypes(), {}));
+    fn->setAttr(
+        "kir.abi",
+        b.getStringAttr(
+            llvm::formatv("{0}", llvm::json::Value(llvm::json::Array(abi)))
+                .str()));
+    return true;
+  }
+};
+
+// Match the complete Chan merge expression, including both empty summaries.
+// A record with three fields or a pair of sums alone does not establish this
+// monoid. Match the fields by their roles in the result, not by their spelling.
+using Predicate = std::function<bool(Value)>;
+Predicate arithmetic(StringRef code, std::vector<Predicate> args) {
+  return [=](Value v) {
+    auto *op = v.getDefiningOp();
+    if (!is(op, "kir.map") || op->getAttrOfType<StringAttr>("opcode") != code ||
+        op->hasAttr("saturate") || op->hasAttr("denormal-fp-math") ||
+        op->getNumOperands() != args.size())
+      return false;
+    for (auto [p, a] : llvm::zip(args, op->getOperands()))
+      if (!p(a))
+        return false;
+    return true;
+  };
+}
+Predicate field(Value record, Attribute name) {
+  return [=](Value v) {
+    auto *p = v.getDefiningOp();
+    return is(p, "kir.project") && p->getOperand(0) == record &&
+           p->getAttr("key") == name;
+  };
+}
+} // namespace
+
+Value matchMomentSamples(Operation *fold, ArrayAttr &names,
+                         Operation **difference) {
+  if (!is(fold, "kir.reduce") || !axisIs(fold, 0))
+    return {};
+  auto *seed = fold->getOperand(0).getDefiningOp(),
+       *init = fold->getOperand(1).getDefiningOp();
+  auto &body = fold->getRegion(0).front();
+  auto *result = body.back().getOperand(0).getDefiningOp();
+  if (!is(seed, "kir.pack") || !is(init, "kir.pack") ||
+      !is(result, "kir.pack") || body.getNumArguments() != 2)
+    return {};
+  names = seed->getAttrOfType<ArrayAttr>("names");
+  if (!names || names.size() != 3 || init->getAttr("names") != names ||
+      result->getAttr("names") != names)
+    return {};
+  auto x = seed->getOperand(1);
+  if (!getElementTypeOrSelf(x).isF32() || !literal(init->getOperand(0), 0) ||
+      !init->getOperand(0).getType().isSignlessInteger(32) ||
+      !identity(init->getOperand(1), "add") ||
+      !identity(init->getOperand(2), "add"))
+    return {};
+  for (auto i : {0, 2}) {
+    auto *full = seed->getOperand(i).getDefiningOp();
+    if (!is(full, "kir.full") || full->getNumOperands() != 2)
+      return {};
+    auto extent = full->getOperand(1);
+    auto *d = extent.getDefiningOp();
+    auto type = dyn_cast<RankedTensorType>(x.getType());
+    if (!type || type.getRank() != 1 ||
+        !((is(d, "kir.dim") && axisIs(d, 0) && d->getOperand(0) == x) ||
+          (!type.isDynamicDim(0) && literal(extent, type.getDimSize(0)))))
+      return {};
+    if (i == 0 ? !literal(full->getOperand(0), 1)
+               : !identity(full->getOperand(0), "add"))
+      return {};
+  }
+  auto a = body.getArgument(0), b = body.getArgument(1);
+  auto an = field(a, names[0]), am = field(a, names[1]),
+       av = field(a, names[2]);
+  auto bn = field(b, names[0]), bm = field(b, names[1]),
+       bv = field(b, names[2]);
+  auto f = arithmetic;
+  Predicate zero = [](Value v) { return literal(v, 0); },
+            one = [](Value v) { return literal(v, 1); };
+  auto n = f("add", {an, bn}), subtract = f("sub", {bm, am});
+  Operation *matchedDifference = nullptr;
+  Predicate delta = [&](Value v) {
+    if (!subtract(v))
+      return false;
+    matchedDifference = v.getDefiningOp();
+    return true;
+  };
+  auto shift =
+      f("mul", {delta, f("fdiv", {f("cast", {bn}),
+                                  f("cast", {f("maximum", {n, one})})})});
+  auto merge = [&](Predicate left, Predicate right, Predicate joined) {
+    return f("select", {f("eq", {an, zero}), right,
+                        f("select", {f("eq", {bn, zero}), left, joined})});
+  };
+  auto mean = merge(am, bm, f("add", {am, shift}));
+  auto spread =
+      merge(av, bv,
+            f("add", {f("add", {av, bv}),
+                      f("mul", {f("mul", {delta, f("cast", {an})}), shift})}));
+  if (!n(result->getOperand(0)) || !mean(result->getOperand(1)) ||
+      !spread(result->getOperand(2)))
+    return {};
+  if (difference)
+    *difference = matchedDifference;
+  return x;
+}
+
+namespace {
+Value RowProjection::projectField(Operation *op) {
+  Value state = op->getOperand(0);
+  ArrayAttr names;
+  auto *fold = state.getDefiningOp();
+  Value x = matchMomentSamples(fold, names);
+  if (!x || !iv)
+    return {};
+  auto width = dims(domain)[1 - ownerAxis].getAsInteger();
+  if (!width || *width <= 0 || *width > INT32_MAX)
+    return {};
+  auto pos = llvm::find(names, op->getAttr("key"));
+  if (pos == names.end())
+    return {};
+  auto tuple = cache.lookup({state, 0});
+  if (!tuple) {
+    auto input = project(x);
+    if (!input || input.getType() != vector(b.getF32Type()))
+      return {};
+    auto types =
+        b.getTupleType({b.getI32Type(), b.getF32Type(), b.getF32Type()});
+    tuple = emit<MemberMoments>(fold, input, types)->getResult(0);
+    cache[{state, 0}] = tuple;
+    collective = true;
+  }
+  auto proj = emit<MomentField>(op, tuple, op->getResultTypes(),
+                    {b.getNamedAttr("position", b.getI64IntegerAttr(pos - names.begin()))});
+  return proj->getResult(0);
+}
+bool RowProjection::compact(ArrayRef<Operation *> effects) {
+  if (!iv || ownerAxis != 0 || effects.size() != 3)
+    return false;
+  auto *fill = effects[0], *scatter = effects[1], *count = effects[2];
+  if (!is(fill, "kir.view_store") || !is(scatter, "kir.scatter_unique") ||
+      !is(count, "kir.view_store") ||
+      fill->getAttrOfType<StringAttr>("layout") != "ia" ||
+      count->getAttrOfType<StringAttr>("layout") != "i" ||
+      !isIV(fill->getOperand(2), iv) || !isIV(count->getOperand(2), iv))
+    return false;
+  auto dst = fill->getOperand(0), cnt = count->getOperand(0);
+  if (!arg(dst) || !arg(cnt) || desc(dst).getString("direction") != "Out" ||
+      desc(cnt).getString("direction") != "Out" || dims(dst) != dims(domain) ||
+      dims(cnt) != llvm::json::Array{dims(domain)[0]} ||
+      dst != scatter->getOperand(0) ||
+      !getElementTypeOrSelf(cnt).isInteger(32) ||
+      !getElementTypeOrSelf(dst).isInteger(32))
+    return false;
+  auto value = uncast(fill->getOperand(1));
+  auto pad = integer(value);
+  if (!pad && map(value, "negate")) {
+    auto pos = integer(value.getDefiningOp()->getOperand(0));
+    if (pos)
+      pad = IntegerAttr::get(pos.getType(), -pos.getValue());
+  }
+  auto *coords = scatter->getOperand(1).getDefiningOp();
+  if (!pad || !pad.getType().isInteger(32) || !is(coords, "kir.pack") ||
+      coords->getNumOperands() != 2 || coords->getOperand(0) != iv)
+    return false;
+  auto *scan = coords->getOperand(1).getDefiningOp(),
+       *sum = count->getOperand(1).getDefiningOp();
+  if (!is(scan, "kir.scan") || !axisIs(scan, 0) ||
+      scan->getAttrOfType<BoolAttr>("inclusive").getValue() ||
+      scan->getAttrOfType<BoolAttr>("reverse").getValue() ||
+      combine(scan->getRegion(0)) != "add" ||
+      !literal(scan->getOperand(1), 0) || reduction(sum, 0) != "add" ||
+      scan->getOperand(0) != sum->getOperand(0))
+    return false;
+  Value ones = scan->getOperand(0), pred = scatter->getOperand(2),
+        values = scatter->getOperand(3);
+  if (!map(ones, "cast") || ones.getDefiningOp()->getOperand(0) != pred ||
+      !getElementTypeOrSelf(ones).isInteger(32) || !map(values, "cast") ||
+      !members(values.getDefiningOp()->getOperand(0)) ||
+      !getElementTypeOrSelf(values).isInteger(32))
+    return false;
+  Value ints = project(ones);
+  if (!ints)
+    return false;
+  Value prefix = emit<MemberScan>(scan, ints, ints.getType())->getResult(0);
+  Value lanes = emit<MemberIndex>(scatter, {domain, row}, ints.getType())
+                    ->getResult(0);
+  emit<MemberCompact>(scatter, {dst, cnt, row, project(pred), prefix, lanes},
+       {}, {b.getNamedAttr("fill", pad)});
+  written.insert(dst);
+  written.insert(cnt);
+  return true;
+}
+bool RowProjection::offsets(ArrayRef<Operation *> writes) {
+  if (iv || writes.size() != 3 || !llvm::all_of(writes, [](Operation *op) {
+        return is(op, "kir.view_store");
+      }))
+    return false;
+  auto *zero = writes[0], *ends = writes[1], *last = writes[2];
+  Value dst = zero->getOperand(0), total = last->getOperand(0);
+  if (dst != ends->getOperand(0) || dst == total || !arg(dst) || !arg(total) ||
+      desc(dst).getString("direction") != "Out" ||
+      desc(total).getString("direction") != "Out" ||
+      getElementTypeOrSelf(dst) != b.getI32Type() ||
+      getElementTypeOrSelf(total) != b.getI32Type() || dims(dst).size() != 1 ||
+      dims(total) != llvm::json::Array{1} ||
+      zero->getAttrOfType<StringAttr>("layout") != "i" ||
+      !literal(zero->getOperand(2), 0) || !literal(zero->getOperand(1), 0) ||
+      ends->getAttrOfType<StringAttr>("layout") != "d" ||
+      last->getAttrOfType<StringAttr>("layout") != "i" ||
+      !literal(last->getOperand(2), 0))
+    return false;
+  auto size = dims(domain)[0].getAsInteger();
+  if (!size || *size <= 0 || *size == INT64_MAX ||
+      dims(dst)[0].getAsInteger() != *size + 1)
+    return false;
+  auto *slice = ends->getOperand(2).getDefiningOp(),
+       *tail = last->getOperand(1).getDefiningOp();
+  if (!is(slice, "kir.slice_domain") ||
+      slice->getAttrOfType<StringAttr>("bounds") != "l" ||
+      !literal(slice->getOperand(0), *size + 1) ||
+      !literal(slice->getOperand(1), 1) || !is(tail, "kir.slice") ||
+      tail->getAttrOfType<StringAttr>("layout") != "i" ||
+      tail->getOperand(0) != ends->getOperand(1) ||
+      !literal(tail->getOperand(1), *size - 1) ||
+      !is(ends->getOperand(1).getDefiningOp(), "kir.scan"))
+    return false;
+  auto prefix = project(ends->getOperand(1));
+  if (!prefix || prefix.getType() != vector(b.getI32Type()))
+    return false;
+  emit<MemberOffsets>(ends, {dst, total, row, prefix}, {});
+  written.insert(dst);
+  written.insert(total);
+  return true;
+}
+
+bool lowerRows(func::FuncOp fn, StringRef dialect, bool binary64Rows,
+               const CallFacts *facts) {
+  OpBuilder b(&fn.front().front());
+  auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
+  if (!abi) {
+    llvm::consumeError(abi.takeError());
+    return false;
+  }
+  auto &args = *abi->getAsArray();
+  for (auto a : fn.getArguments()) {
+    auto e = getElementTypeOrSelf(a);
+    if (!(e.isF16() || e.isBF16() || e.isF32() || (binary64Rows && e.isF64()) || e.isSignlessInteger(32) ||
+          (isa<MemRefType>(a.getType()) ? e.isSignlessInteger(64)
+                                        : e.isUnsignedInteger(64))))
+      return false;
+  }
+  Operation *loop = nullptr;
+  for (auto &op : fn.front())
+    if (is(&op, "kir.forall")) {
+      if (loop)
+        return false;
+      loop = &op;
+    }
+  Block *src = &fn.front();
+  Value iv;
+  if (loop) {
+    if (loop->getNumOperands() != 1)
+      return false;
+    for (auto &op : fn.front().without_terminator())
+      if (&op != loop && !isMemoryEffectFree(&op))
+        return false;
+    src = &loop->getRegion(0).front();
+    iv = src->getArgument(0);
+  }
+  SmallVector<Operation *> effects;
+  for (auto &op : src->without_terminator()) {
+    if (!effects.empty() && is(&op, "kir.view_load") &&
+        llvm::any_of(args, [](auto &d) {
+          return d.getAsObject()->getString("direction") == "InOut";
+        }))
+      return false;
+    if (is(&op, "kir.view_store") || is(&op, "kir.scatter_unique"))
+      effects.push_back(&op);
+    else if (!is(&op, "kir.view_load") && !isMemoryEffectFree(&op))
+      return false;
+  }
+  if (effects.empty())
+    return false;
+  BlockArgument domain;
+  unsigned axis = 0;
+  if (loop) {
+    auto *r = loop->getOperand(0).getDefiningOp();
+    if (!unitRange(r))
+      return false;
+    auto bound = r->getAttrOfType<DenseI64ArrayAttr>("kir.bound_axis");
+    auto domainExtent = [&](BlockArgument a, unsigned axis) {
+      // specializeShapes may have replaced a dynamic dimension with a
+      // constant. Retain the exact ABI axis, even for square views.
+      if (bound)
+        return bound.size() == 2 && bound[0] == a.getArgNumber() &&
+               bound[1] == axis &&
+               matchesExtent(r->getOperand(1), a, axis, facts);
+      return matchesExtent(r->getOperand(1), a, axis, nullptr);
+    };
+    for (auto a : fn.getArguments()) {
+      auto m = dyn_cast<MemRefType>(a.getType());
+      if (!m || m.getRank() != 2)
+        continue;
+      for (unsigned ax : {0u, 1u})
+        if (domainExtent(a, ax)) {
+          // For a square domain the accesses, not the equal bound, identify
+          // which axis the source induction variable traverses.
+          bool used =
+              llvm::any_of(src->without_terminator(), [&](Operation &op) {
+                return (is(&op, "kir.view_load") ||
+                        is(&op, "kir.view_store")) &&
+                       op.getOperand(0) == a &&
+                       op.getAttrOfType<StringAttr>("layout") ==
+                           (ax ? "ai" : "ia");
+              });
+          if (used) {
+            domain = a;
+            axis = ax;
+            break;
+          }
+        }
+      if (domain)
+        break;
+    }
+  } else {
+    auto rectangular = llvm::find_if(effects, [](Operation *op) {
+      return is(op, "kir.view_store") &&
+             op->getAttrOfType<StringAttr>("layout") == "aa";
+    });
+    auto *s = rectangular == effects.end() ? effects.front() : *rectangular;
+    if (!is(s, "kir.view_store"))
+      return false;
+    domain = dyn_cast<BlockArgument>(s->getOperand(0));
+    if (!domain || domain.getOwner() != src)
+      return false;
+    auto m = cast<MemRefType>(domain.getType());
+    if (m.getRank() == 1) {
+      if (effects.size() == 3 &&
+          effects[1]->getAttrOfType<StringAttr>("layout") == "d")
+        for (auto a : fn.getArguments()) {
+          auto m = dyn_cast<MemRefType>(a.getType());
+          if (m && m.getRank() == 1 &&
+              args[a.getArgNumber()].getAsObject()->getString("direction") ==
+                  "In") {
+            domain = a;
+            break;
+          }
+        }
+      // A vector store of a matrix reduction owns the unreduced axis.
+      for (auto &op : *src)
+        if (is(&op, "kir.reduce") &&
+            isa<RankedTensorType>(op.getOperand(0).getType()) &&
+            cast<RankedTensorType>(op.getOperand(0).getType()).getRank() == 2 &&
+            getElementTypeOrSelf(op.getResult(0)).isF32()) {
+          for (auto &read : *src)
+            if (is(&read, "kir.view_load") &&
+                read.getAttrOfType<StringAttr>("layout") == "aa") {
+              domain = dyn_cast<BlockArgument>(read.getOperand(0));
+              axis = axisIs(&op, 0) ? 1 : 0;
+              break;
+            }
+          break;
+        }
+    } else if (m.getRank() != 2)
+      return false;
+  }
+  if (!domain)
+    return false;
+  // A row per output column would gather strided matrix elements across the
+  // GPU lanes. Let the owner scheduler tile independent columns together.
+  if (dialect == "block" && axis == 1 &&
+      llvm::any_of(src->without_terminator(), [](Operation &op) {
+        return is(&op, "kir.reduce") &&
+               getElementTypeOrSelf(op.getResult(0)).isF32();
+      }))
+    return false;
+  bool singleton = cast<MemRefType>(domain.getType()).getRank() == 1;
+  // bindViews projects a transposed logical owner onto physical axis zero.
+  auto target = b.create<OrderedOwnerSpace>(
+      fn.getLoc(), singleton ? ValueRange{} : ValueRange{domain},
+      singleton ? ArrayRef<int64_t>{} : ArrayRef<int64_t>{0});
+  target->setAttr("kir.member_projection", b.getUnitAttr());
+  auto &bb = target.getBody().emplaceBlock();
+  b.setInsertionPointToStart(&bb);
+  Value row = singleton
+                  ? Value(b.create<arith::ConstantIndexOp>(fn.getLoc(), 0))
+                  : bb.addArgument(b.getIndexType(), fn.getLoc());
+  RowProjection p{fn, args, domain, axis, iv, row, b};
+  p.binary64Rows = binary64Rows;
+  p.indexedExtrema = dialect == "block";
+  bool ok = p.compact(effects) || p.offsets(effects);
+  if (!ok) {
+    for (auto *s : effects)
+      if (!is(s, "kir.view_store") || !p.publish(s))
+        return false;
+    if (!p.collective)
+      return false;
+  }
+  for (auto a : fn.getArguments())
+    if (p.desc(a).getString("direction") == "Out" && !p.written.contains(a))
+      return false;
+  b.create<OwnerEnd>(src->getTerminator()->getLoc());
+  if (singleton && dialect == "cpu" && !bb.getOps<MemberColumnSum>().empty()) {
+    row.replaceAllUsesWith(bb.addArgument(b.getIndexType(), fn.getLoc()));
+    row.getDefiningOp()->erase();
+    target.getViewsMutable().assign(domain);
+    target.setAxesAttr(b.getDenseI64ArrayAttr({0}));
+  }
+  if (!p.bindViews())
+    return false;
+  while (fn.front().getTerminator()->getPrevNode() != target.getOperation())
+    fn.front().getTerminator()->getPrevNode()->erase();
+  fn->removeAttr("kir.structured");
+  fn->setAttr("kir.domain_arg", b.getI64IntegerAttr(domain.getArgNumber()));
+  // A rejected speculative projection is discarded together with its ABI.
+  ScopedDiagnosticHandler scoped(fn.getContext(),
+                                 [](Diagnostic &) { return success(); });
+  return succeeded(verify(fn));
+}
+
+// A fold over a nonempty domain admits a partition with exactly one segment.
+// In that partition the summary is the result: there is no reassociation of
+// the combiner and no cross-segment state. The resulting reductions can use
+// the ordinary row schedule (including multiple physical strips per row).
+// Operate on the row projection trial, leaving the original IR intact when
+// its summary, captures or publication cannot be projected.
+static bool inlineRowSummary(Operation &fold, const CallFacts &facts) {
+  if (!is(&fold, "kir.region_fold") || !axisIs(&fold, 1))
+    return false;
+  auto inputs = fold.getOperands().drop_back();
+  unsigned sources = fold.getAttrOfType<IntegerAttr>("sources").getInt();
+  std::optional<int64_t> width;
+  for (Value source : inputs.take_front(sources)) {
+    auto *read = source.getDefiningOp();
+    if (!is(read, "kir.view_load") || read->getAttrOfType<StringAttr>("layout") != "aa")
+      return false;
+    auto size = boundExtent(read->getOperand(0), 1, &facts);
+    if (!size || *size <= 0 || (width && width != size) ||
+        (facts.segmentWidth && *size > facts.segmentWidth))
+      return false;
+    width = size;
+  }
+  auto &block = fold.getRegion(0).front();
+  auto yielded = block.back().getOperand(0);
+  auto *pack = yielded.getDefiningOp();
+  if (!is(pack, "kir.pack") || pack->getBlock() != &block)
+    return false;
+  auto names = pack->getAttrOfType<ArrayAttr>("names");
+  if (!names || names.size() != pack->getNumOperands() ||
+      block.getNumArguments() != inputs.size())
+    return false;
+  SmallVector<std::pair<Operation *, Value>> outputs;
+  for (auto *use : fold.getUsers()) {
+    if (!is(use, "kir.project"))
+      return false;
+    auto it = llvm::find(names, use->getAttr("key"));
+    if (it == names.end())
+      return false;
+    Value value = pack->getOperand(it - names.begin());
+    if (value.getType() != use->getResult(0).getType())
+      return false;
+    outputs.emplace_back(use, value);
+  }
+  IRMapping mapping;
+  mapping.map(block.getArguments(), inputs);
+  OpBuilder builder(&fold);
+  for (auto &op : block.without_terminator())
+    if (&op != pack)
+      builder.clone(op, mapping);
+  for (auto [project, value] : outputs) {
+    project->getResult(0).replaceAllUsesWith(mapping.lookupOrDefault(value));
+    project->erase();
+  }
+  fold.erase();
+  return true;
+}
+
+} // namespace
+bool selectRowReductions(func::FuncOp fn, StringRef dialect,
+                         int64_t maxResidentWidth, bool binary64Rows,
+                         const CallFacts *facts) {
+  if (fn->hasAttr("kir.strict_numerics") ||
+      fn->getAttrOfType<StringAttr>("kir.normalization") == "source")
+    return false;
+  if (!fn.walk([](Operation *op) {
+           return is(op, "kir.reduce") || is(op, "kir.scan")
+                      ? WalkResult::interrupt()
+                      : WalkResult::advance();
+         }).wasInterrupted())
+    return false;
+  // Projection also rewrites argument views. Commit the complete match or
+  // leave the original region and its signature available to panel lowering.
+  OwningOpRef<func::FuncOp> trial(fn.clone());
+  if (facts) {
+    SmallVector<Operation *> summaries;
+    for (auto &op : trial->front().without_terminator())
+      if (is(&op, "kir.region_fold"))
+        summaries.push_back(&op);
+    for (auto *fold : summaries)
+      inlineRowSummary(*fold, *facts);
+  }
+  if (!lowerRows(*trial, dialect, binary64Rows, facts))
+    return false;
+  // A scan published directly as a row has an ordered carry in the
+  // member projection. It can stream through a single owner even when
+  // the exit has no resident row wide enough for all members.
+  if (dialect == "block") {
+    auto &loop = trial->front().front();
+    if (!loop.getRegion(0).front().getOps<MemberColumnSum>().empty())
+      return false;
+    bool resident = llvm::any_of(loop.getRegion(0).front(), [](Operation &op) {
+      if (auto scan = dyn_cast<MemberScan>(op)) {
+        if (!scan.getPrefix().hasOneUse())
+          return true;
+        auto *use = *scan.getPrefix().getUsers().begin();
+        if (auto cast = dyn_cast<Map>(use);
+            cast && cast.getOpcode() == "cast" && !use->hasAttr("saturate") &&
+            cast->getResult(0).hasOneUse())
+          use = *cast->getResult(0).getUsers().begin();
+        return !isa<MemberWrite>(use);
+      }
+      return false;
+    });
+    if (resident) {
+      auto slot = (*trial)->getAttrOfType<IntegerAttr>("kir.domain_arg").getInt();
+      auto mem = cast<MemRefType>(trial->getArgument(slot).getType());
+      auto width = mem.getDimSize(mem.getRank() - 1);
+      if (width <= 0 || width > maxResidentWidth)
+        return false;
+    }
+  }
+  fn->setAttrs((*trial)->getAttrs());
+  fn.getBody().takeBody(trial->getBody());
+  return true;
+}
+
+} // namespace intentdsl::kir

@@ -1,0 +1,737 @@
+{
+  "version": "5",
+  "facts": {
+    "launch": {
+      "value": 3500,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/launch",
+        "error": "range [3000, 4000], n=8"
+      }
+    },
+    "read_1_private_bw": {
+      "value": 13.1072,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/read_1_private_bw",
+        "error": "range [10.9227, 13.1072], n=8"
+      }
+    },
+    "write_1_private_bw": {
+      "value": 13.1072,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/write_1_private_bw",
+        "error": "range [13.1072, 13.1072], n=8"
+      }
+    },
+    "read_16_private_bw": {
+      "value": 0.5851428571428572,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/read_16_private_bw",
+        "error": "range [0.585143, 0.682667], n=8"
+      }
+    },
+    "write_16_private_bw": {
+      "value": 0.5851428571428572,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/write_16_private_bw",
+        "error": "range [0.585143, 0.682667], n=8"
+      }
+    },
+    "read_1_mid_bw": {
+      "value": 116.50844444444445,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/read_1_mid_bw",
+        "error": "range [104.858, 116.508], n=8"
+      }
+    },
+    "write_1_mid_bw": {
+      "value": 131.072,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/write_1_mid_bw",
+        "error": "range [131.072, 131.072], n=8"
+      }
+    },
+    "read_16_mid_bw": {
+      "value": 2.081032258064516,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/read_16_mid_bw",
+        "error": "range [2.048, 2.11406], n=8"
+      }
+    },
+    "write_16_mid_bw": {
+      "value": 1.5603809523809524,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/write_16_mid_bw",
+        "error": "range [1.48945, 1.59844], n=8"
+      }
+    },
+    "read_1_shared_bw": {
+      "value": 220.90582397782396,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/read_1_shared_bw",
+        "error": "range [209.715, 226.719], n=8"
+      }
+    },
+    "write_1_shared_bw": {
+      "value": 246.72376470588236,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/write_1_shared_bw",
+        "error": "range [239.675, 254.2], n=8"
+      }
+    },
+    "read_16_shared_bw": {
+      "value": 2.449943925233645,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/read_16_shared_bw",
+        "error": "range [2.41607, 2.48478], n=8"
+      }
+    },
+    "write_16_shared_bw": {
+      "value": 1.4747933533786992,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/write_16_shared_bw",
+        "error": "range [1.43641, 1.51528], n=8"
+      }
+    },
+    "read_1_dram_bw": {
+      "value": 241.5074316870536,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/read_1_dram_bw",
+        "error": "range [240.749, 241.616], n=8"
+      }
+    },
+    "write_1_dram_bw": {
+      "value": 271.97135922346047,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/write_1_dram_bw",
+        "error": "range [270.6, 274.755], n=8"
+      }
+    },
+    "read_16_dram_bw": {
+      "value": 2.4151044009111557,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/read_16_dram_bw",
+        "error": "range [2.15093, 2.51194], n=8"
+      }
+    },
+    "write_16_dram_bw": {
+      "value": 1.5414574549498639,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/write_16_dram_bw",
+        "error": "range [1.51228, 1.56592], n=8"
+      }
+    },
+    "dma_in_bw": {
+      "value": 16.872680951238237,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/dma_in_bw",
+        "error": "range [16.6352, 17.0663], n=8"
+      }
+    },
+    "dma_in_latency": {
+      "value": 34.46634017412934,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/dma_in_latency",
+        "error": "range [30.803, 36.7693], n=8"
+      }
+    },
+    "dma_in_rmse": {
+      "value": 11.050408650566453,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/dma_in_rmse",
+        "error": "range [8.17297, 13.7962], n=8"
+      }
+    },
+    "dma_out_bw": {
+      "value": 17.380105996450784,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/dma_out_bw",
+        "error": "range [17.0853, 17.8839], n=8"
+      }
+    },
+    "dma_out_latency": {
+      "value": 7.929102179422912,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/dma_out_latency",
+        "error": "range [4.78078, 10.7082], n=8"
+      }
+    },
+    "dma_out_rmse": {
+      "value": 7.380413614526948,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/dma_out_rmse",
+        "error": "range [5.75252, 9.89977], n=8"
+      }
+    },
+    "compute": {
+      "value": 20.36261840120664,
+      "unit": "lane/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/compute",
+        "error": "range [20.1649, 20.5603], n=8"
+      }
+    },
+    "compute_max_64": {
+      "value": 53.57142857142857,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/compute_max_64",
+        "error": "range [44.6429, 62.5], n=8"
+      }
+    },
+    "compute_max_512": {
+      "value": 71.42857142857143,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/compute_max_512",
+        "error": "range [62.5, 71.4286], n=8"
+      }
+    },
+    "compute_max_2048": {
+      "value": 107.14285714285714,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/compute_max_2048",
+        "error": "range [107.143, 116.071], n=8"
+      }
+    },
+    "compute_sum_64": {
+      "value": 89.28571428571429,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/compute_sum_64",
+        "error": "range [89.2857, 98.2143], n=8"
+      }
+    },
+    "compute_sum_512": {
+      "value": 98.21428571428571,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/compute_sum_512",
+        "error": "range [98.2143, 107.143], n=8"
+      }
+    },
+    "compute_sum_2048": {
+      "value": 151.78571428571428,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/compute_sum_2048",
+        "error": "range [142.857, 151.786], n=8"
+      }
+    },
+    "compute_exp_64": {
+      "value": 955.3572109767368,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/compute_exp_64",
+        "error": "range [955.357, 964.286], n=8"
+      }
+    },
+    "compute_exp_512": {
+      "value": 1410.7142857142858,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/compute_exp_512",
+        "error": "range [1410.71, 1410.71], n=8"
+      }
+    },
+    "compute_exp_2048": {
+      "value": 2946.4285714285716,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/compute_exp_2048",
+        "error": "range [2937.5, 2946.43], n=8"
+      }
+    },
+    "sync": {
+      "value": 23.4375,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/sync",
+        "error": "range [19.5312, 27.3438], n=8"
+      }
+    },
+    "first_io": {
+      "value": 1867.9051727967308,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/first_io",
+        "error": "range [877.413, 1884.91], n=8"
+      }
+    },
+    "dma_in_sync_latency": {
+      "value": 389.5919654116375,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/dma_in_sync_latency",
+        "error": "range [374.737, 399.286], n=8"
+      }
+    },
+    "dma_out_sync_latency": {
+      "value": 252.6177715726896,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/dma_out_sync_latency",
+        "error": "range [247.767, 258.79], n=8"
+      }
+    },
+    "dma_in_single_bw": {
+      "value": 27.15947247654497,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/dma_in_single_bw",
+        "error": "range [26.3159, 28.4924], n=8"
+      }
+    },
+    "dma_out_single_bw": {
+      "value": 36.35964179104476,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/dma_out_single_bw",
+        "error": "range [34.3112, 37.8738], n=8"
+      }
+    },
+    "read_1": {
+      "value": 241.5074316870536,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/read_1",
+        "error": "range [240.749, 241.616], n=8"
+      }
+    },
+    "read_16": {
+      "value": 2.4151044009111557,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/read_16",
+        "error": "range [2.15093, 2.51194], n=8"
+      }
+    },
+    "write_1": {
+      "value": 271.97135922346047,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/write_1",
+        "error": "range [270.6, 274.755], n=8"
+      }
+    },
+    "write_16": {
+      "value": 1.5414574549498639,
+      "unit": "B/ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; CNRT notifier; 64 KiB, 1 MiB, 8 MiB and 256 MiB footprints; six-size DMA fit at 256..8192 bytes, 256 copies; sync_io barrier; differential 128-16 sync DMA-compute round-trip fit at 256..8192 bytes (16 tasks and 1 task); unmanaged clocks",
+        "benchmark": "intent_bench.calibration/write_16",
+        "error": "range [1.51228, 1.56592], n=8"
+      }
+    },
+    "compute_guarded_div_vv_64": {
+      "value": 1482.142857142857,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed guarded_reciprocal_product",
+        "benchmark": "intent_bench.calibration/compute_guarded_div_vv_64",
+        "error": "range [1482.14, 1491.07], n=9"
+      }
+    },
+    "compute_guarded_div_vv_512": {
+      "value": 2214.285714285714,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed guarded_reciprocal_product",
+        "benchmark": "intent_bench.calibration/compute_guarded_div_vv_512",
+        "error": "range [2205.36, 2214.29], n=9"
+      }
+    },
+    "compute_guarded_div_vv_2048": {
+      "value": 4705.357142857143,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed guarded_reciprocal_product",
+        "benchmark": "intent_bench.calibration/compute_guarded_div_vv_2048",
+        "error": "range [4696.43, 4714.29], n=9"
+      }
+    },
+    "compute_guarded_div_vs_64": {
+      "value": 1348.2142857142858,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed guarded_reciprocal_product",
+        "benchmark": "intent_bench.calibration/compute_guarded_div_vs_64",
+        "error": "range [1348.21, 1357.14], n=9"
+      }
+    },
+    "compute_guarded_div_vs_512": {
+      "value": 1794.642857142857,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed guarded_reciprocal_product",
+        "benchmark": "intent_bench.calibration/compute_guarded_div_vs_512",
+        "error": "range [1785.71, 1794.64], n=9"
+      }
+    },
+    "compute_guarded_div_vs_2048": {
+      "value": 3357.1428571428573,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed guarded_reciprocal_product",
+        "benchmark": "intent_bench.calibration/compute_guarded_div_vs_2048",
+        "error": "range [3348.21, 3357.14], n=9"
+      }
+    },
+    "compute_guarded_div_sv_64": {
+      "value": 1196.4285714285713,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed guarded_reciprocal_product",
+        "benchmark": "intent_bench.calibration/compute_guarded_div_sv_64",
+        "error": "range [1187.50, 1196.43], n=9"
+      }
+    },
+    "compute_guarded_div_sv_512": {
+      "value": 1803.5714285714287,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed guarded_reciprocal_product",
+        "benchmark": "intent_bench.calibration/compute_guarded_div_sv_512",
+        "error": "range [1794.64, 1803.57], n=9"
+      }
+    },
+    "compute_guarded_div_sv_2048": {
+      "value": 3901.785441807338,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed guarded_reciprocal_product",
+        "benchmark": "intent_bench.calibration/compute_guarded_div_sv_2048",
+        "error": "range [3892.86, 3901.79], n=9"
+      }
+    },
+    "compute_certified_div_vv_64": {
+      "value": 5937.5,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed certified_div_rn",
+        "benchmark": "intent_bench.calibration/compute_certified_div_vv_64",
+        "error": "range [5928.57, 5937.50], n=9"
+      }
+    },
+    "compute_certified_div_vv_512": {
+      "value": 8955.357142857143,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed certified_div_rn",
+        "benchmark": "intent_bench.calibration/compute_certified_div_vv_512",
+        "error": "range [8946.43, 8964.29], n=9"
+      }
+    },
+    "compute_certified_div_vv_2048": {
+      "value": 19303.571428571428,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed certified_div_rn",
+        "benchmark": "intent_bench.calibration/compute_certified_div_vv_2048",
+        "error": "range [19303.57, 19303.57], n=9"
+      }
+    },
+    "compute_certified_div_vs_64": {
+      "value": 3705.3571428571427,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed certified_div_rn",
+        "benchmark": "intent_bench.calibration/compute_certified_div_vs_64",
+        "error": "range [3705.36, 3705.36], n=9"
+      }
+    },
+    "compute_certified_div_vs_512": {
+      "value": 5508.928571428572,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed certified_div_rn",
+        "benchmark": "intent_bench.calibration/compute_certified_div_vs_512",
+        "error": "range [5500.00, 5508.93], n=9"
+      }
+    },
+    "compute_certified_div_vs_2048": {
+      "value": 11678.57142857143,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed certified_div_rn",
+        "benchmark": "intent_bench.calibration/compute_certified_div_vs_2048",
+        "error": "range [11669.64, 11687.50], n=9"
+      }
+    },
+    "compute_certified_div_sv_64": {
+      "value": 5750,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed certified_div_rn",
+        "benchmark": "intent_bench.calibration/compute_certified_div_sv_64",
+        "error": "range [5750.00, 5750.00], n=9"
+      }
+    },
+    "compute_certified_div_sv_512": {
+      "value": 8642.857142857143,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed certified_div_rn",
+        "benchmark": "intent_bench.calibration/compute_certified_div_sv_512",
+        "error": "range [8642.86, 8642.86], n=9"
+      }
+    },
+    "compute_certified_div_sv_2048": {
+      "value": 18598.214285714286,
+      "unit": "ns",
+      "source": {
+        "device": "MLU370",
+        "isa": "mtp_372",
+        "toolchain": "cncc v4.7.2 clang version 11.1.0",
+        "conditions": "16 block tasks; FP32 operands 1 and 1.75; CNRT notifier differential 128 minus 16 invocations of the installed certified_div_rn",
+        "benchmark": "intent_bench.calibration/compute_certified_div_sv_2048",
+        "error": "range [18598.21, 18607.14], n=9"
+      }
+    }
+  }
+}

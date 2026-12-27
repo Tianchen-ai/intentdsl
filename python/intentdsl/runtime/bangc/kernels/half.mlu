@@ -1,0 +1,53 @@
+// cncc 4.7.2, mtp_372: __bang_float2half_rn rounds ties-to-even across normal,
+// subnormal, underflow, overflow, and NaN inputs, losing the sign bit only on
+// FP32 -0.0f (0x80000000 -> 0x0000). Extract the input sign bit in vector
+// lanes and OR 0x8000 into the converted FP16 result without SDK fallback.
+__mlu_func__ void narrow_half_rn(half *dst, const float *src, int lanes) {
+  if (lanes <= 0)
+    return;
+  __nram__ int w32[1024] __attribute__((aligned(128)));
+  __nram__ short w16[1024] __attribute__((aligned(128)));
+  unsigned long out_addr = (unsigned long)dst, in_addr = (unsigned long)src;
+  bool aligned = ((out_addr | in_addr) & 63UL) == 0;
+  bool disjoint = out_addr + 2UL * (unsigned long)lanes <= in_addr ||
+                  in_addr + 4UL * (unsigned long)lanes <= out_addr;
+  bool in_place = out_addr == in_addr;
+
+  // A 64-element half destination also meets the byte-vector alignment.
+  int full = aligned && (disjoint || in_place) ? ((lanes / 64) * 64) : 0;
+  if (full > 0) {
+    if (disjoint)
+      __bang_float2half_rn(dst, (float *)src, full);
+    for (int off = 0; off < full; off += 1024) {
+      int ch = (full - off < 1024) ? (full - off) : 1024;
+      // The mtp_372 conversion permits overlap. Save the signs before
+      // narrowing in place. Each 2-byte result ends before the next
+      // unread 4-byte input, including at a short final chunk.
+      asm volatile("fuse.nram.s32 [%[mask]], %[count], [%[src]], "
+                   ".lt(0), .mul(%[sign]);"
+                   :: [mask]"r"(w32), [count]"r"(ch), [src]"r"(src + off),
+                      [sign]"r"(-32768) : "memory");
+      __bang_int322int16(w16, w32, ch, 0, 0);
+      if (in_place)
+        __bang_float2half_rn(dst + off, (float *)src + off, ch);
+      __bang_bor((char *)(dst + off), (const char *)(dst + off),
+                 (const char *)w16, ch * 2);
+    }
+  }
+  for (int off = full; off < lanes; off += 1024) {
+    int rem = (lanes - off < 1024) ? (lanes - off) : 1024;
+    int ch = ((rem + 127) / 128) * 128;
+    __bang_write_value((float *)w32, ch, 0.0f);
+    __sync_compute();
+    __memcpy(w32, src + off, rem * sizeof(float), NRAM2NRAM);
+    __sync_io();
+    __bang_float2half_rn((half *)w16, (float *)w32, ch);
+    __bang_lt_scalar(w32, w32, 0, ch);
+    __bang_int322int16((short *)w32, w32, ch, 0, 0);
+    __bang_mul_scalar((short *)w32, (short *)w32, (short)-32768, ch);
+    __bang_bor((char *)w16, (const char *)w16, (const char *)w32, ch * 2);
+    __sync_compute();
+    __memcpy(dst + off, w16, rem * sizeof(half), NRAM2NRAM);
+    __sync_io();
+  }
+}

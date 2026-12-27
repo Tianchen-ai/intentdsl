@@ -1,0 +1,1096 @@
+#include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
+#include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
+#include "intentdsl/levels/execution/cpu/ir/Ops.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerChoice.h"
+#include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
+#include "intentdsl/levels/algorithm/kir/ir/Storage.h"
+#include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/IR/IRMapping.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/ADT/StringSwitch.h"
+
+namespace intentdsl::cpu {
+using namespace mlir;
+
+Value PanelOrigin::coordinate(HostBuilder &b, PanelCoord c) const {
+  switch (c) {
+  case PanelCoord::Zero:
+    return zero;
+  case PanelCoord::Group:
+    return group;
+  case PanelCoord::Col:
+    return column;
+  case PanelCoord::ColumnTile:
+    return b.div(column, b.index(tileWidth));
+  case PanelCoord::Row:
+    return row;
+  case PanelCoord::Src:
+    return src;
+  case PanelCoord::Dest:
+    return dest;
+  case PanelCoord::DestDivMult:
+    return b.div(dest, b.index(multiplicity));
+  case PanelCoord::DestModMult:
+    return b.rem(dest, b.index(multiplicity));
+  case PanelCoord::Batch:
+    return batch;
+  case PanelCoord::Chunk:
+    return chunk;
+  case PanelCoord::ChunkTimesK:
+    return b.mul(chunk, depth);
+  case PanelCoord::Head:
+    return head;
+  }
+  llvm_unreachable("invalid panel coordinate");
+}
+
+// (group, row, col, k) -> physical view coordinates. K contributes to
+// the panel strides but is zero at its origin.
+void bindContractLayouts(Operation &domain, Operation &dot, Builder &b) {
+  SmallVector<Attribute> maps;
+  for (bool left : {true, false}) {
+    int64_t reduction =
+        dot.getAttrOfType<IntegerAttr>(left ? "lhs_k" : "rhs_k").getInt();
+    int64_t group =
+        dot.getAttrOfType<IntegerAttr>(left ? "lhs_batch" : "rhs_batch")
+            .getInt();
+    int64_t rank =
+        cast<MemRefType>(dot.getOperand(left ? 0 : 1).getType()).getRank();
+    SmallVector<AffineExpr> axes(rank, b.getAffineConstantExpr(0));
+    int64_t member = 0;
+    while (member == group || member == reduction)
+      ++member;
+    axes[member] = b.getAffineDimExpr(left ? 1 : 2);
+    axes[reduction] = b.getAffineDimExpr(3);
+    if (group >= 0)
+      axes[group] = b.getAffineDimExpr(0);
+    maps.push_back(
+        AffineMapAttr::get(AffineMap::get(4, 0, axes, b.getContext())));
+  }
+  domain.setAttr("cpu.operand_maps", b.getArrayAttr(maps));
+}
+FailureOr<PanelLayout> readContractLayout(Operation &domain, unsigned operand) {
+  auto maps = domain.getAttrOfType<ArrayAttr>("cpu.operand_maps");
+  if (!maps || operand >= maps.size())
+    return domain.emitError("missing CPU contract operand map");
+  auto attr = dyn_cast<AffineMapAttr>(maps[operand]);
+  if (!attr || attr.getValue().getNumDims() != 4 ||
+      !attr.getValue().isProjectedPermutation(/*allowZeroInResults=*/true))
+    return domain.emitError("invalid panel indexing map");
+  PanelLayout layout;
+  static constexpr PanelCoord coords[] = {PanelCoord::Group, PanelCoord::Src,
+                                          PanelCoord::Col, PanelCoord::Zero};
+  auto map = attr.getValue();
+  layout.axes.assign(2, -1);
+  for (auto [i, expr] : llvm::enumerate(map.getResults())) {
+    if (isa<AffineConstantExpr>(expr)) {
+      layout.origin.push_back(PanelCoord::Zero);
+      continue;
+    }
+    auto d = cast<AffineDimExpr>(expr).getPosition();
+    if (d >= 4 || d == (operand ? 1u : 2u))
+      return domain.emitError("unexpected panel axis");
+    layout.origin.push_back(coords[d]);
+    if (d)
+      layout.axes[operand ? d != 3 : d == 3] = i;
+  }
+  if (llvm::is_contained(layout.axes, -1))
+    return domain.emitError("missing matrix panel axis");
+  return layout;
+}
+
+MemRefType PanelParameter::type() const {
+  SmallVector<int64_t> shape(extents);
+  for (auto &extent : shape)
+    if (extent < 0)
+      extent = ShapedType::kDynamic;
+  return MemRefType::get(shape, element, StridedLayoutAttr::get(element.getContext(), 0, strides));
+}
+
+// Matrix arithmetic uses signless integer SSA. Signedness on an ABI
+// element selects the extending/converting op.
+Value convertMatrixElement(OpBuilder &b, Location loc, Value value, Type result) {
+  if (value.getType() == result)
+    return value;
+  Type src = getElementTypeOrSelf(value.getType()), dst = getElementTypeOrSelf(result);
+  bool unsignedInput = src.isUnsignedInteger();
+  if (auto integer = dyn_cast<IntegerType>(src); integer && !integer.isSignless()) {
+    Type signless = b.getIntegerType(integer.getWidth());
+    if (auto shaped = dyn_cast<ShapedType>(value.getType()))
+      signless = shaped.clone(signless);
+    value = b.create<UnrealizedConversionCastOp>(loc, signless, value).getResult(0);
+  }
+  if (value.getType() == result)
+    return value;
+  if (isa<IntegerType>(src)) {
+    if (isa<FloatType>(dst))
+      return unsignedInput ? Value(b.create<arith::UIToFPOp>(loc, result, value))
+                           : Value(b.create<arith::SIToFPOp>(loc, result, value));
+    return unsignedInput ? Value(b.create<arith::ExtUIOp>(loc, result, value))
+                         : Value(b.create<arith::ExtSIOp>(loc, result, value));
+  }
+  if (isa<IntegerType>(dst))
+    return b.create<arith::FPToSIOp>(loc, result, value);
+  if (dst.getIntOrFloatBitWidth() > src.getIntOrFloatBitWidth())
+    return b.create<arith::ExtFOp>(loc, result, value);
+  if (src.getIntOrFloatBitWidth() == dst.getIntOrFloatBitWidth()) {
+    Type wide = b.getF32Type();
+    if (auto shaped = dyn_cast<ShapedType>(result))
+      wide = shaped.clone(wide);
+    value = b.create<arith::ExtFOp>(loc, wide, value);
+  }
+  return b.create<arith::TruncFOp>(loc, result, value);
+}
+
+namespace {
+Type panelArgumentElement(func::FuncOp fn, Value source) {
+  Type element = cast<MemRefType>(source.getType()).getElementType();
+  auto abi = llvm::cantFail(
+      llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi")));
+  auto slot = cast<BlockArgument>(source).getArgNumber();
+  StringRef dtype = *(*abi.getAsArray())[slot].getAsObject()->getString("dtype");
+  if (auto integer = dyn_cast<IntegerType>(element);
+      integer && dtype.starts_with("u"))
+    return IntegerType::get(fn.getContext(), integer.getWidth(),
+                            IntegerType::Unsigned);
+  return element;
+}
+
+RankedTensorType panelCarrier(const PanelParameter &view, Type element) {
+  return RankedTensorType::get(view.type().getShape(), element,
+                               PanelEncodingAttr::get(element.getContext(),
+                                                      Builder(element.getContext()).getDenseI64ArrayAttr(view.axes)));
+}
+
+} // namespace
+
+namespace {
+struct PanelViews {
+  func::FuncOp fn;
+  Operation &domain;
+  OpBuilder &b;
+  ArrayRef<int64_t> extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
+  ArrayRef<int64_t> tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
+  ArrayRef<int64_t> shape = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.panel_extents");
+  StringAttr packing = domain.getAttrOfType<StringAttr>("cpu.packing");
+  StringRef pack = packing ? packing.getValue() : StringRef{};
+  int64_t m = extents[0], n = extents[1], k = extents[2];
+  int64_t mr = tile[0], nr = tile[1];
+  int64_t rows = shape[0], cols = shape[1];
+  bool routed = domain.hasAttr("cpu.route_storage");
+  PackedPanelGeometry geometry = readPackedPanelGeometry(domain);
+  SmallVector<PanelParameter, 4> params;
+
+  PanelParameter argument(Value source, ArrayRef<int64_t> ext,
+                          ArrayRef<int64_t> axes, ArrayRef<PanelCoord> coordinate,
+                          ArrayRef<int> panelAxes) {
+    PanelParameter param{source, panelArgumentElement(fn, source)};
+    param.extents.assign(ext.begin(), ext.end());
+    param.axes.assign(axes.begin(), axes.end());
+    auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(cast<BlockArgument>(source).getArgNumber(),
+                                                         "cpu.strides");
+    for (auto [axis, coord] : llvm::enumerate(coordinate))
+      if (coord != PanelCoord::Zero)
+        param.origin.push_back({coord, strides[axis]});
+    for (int axis : panelAxes)
+      param.strides.push_back(strides[axis]);
+    return param;
+  }
+  LogicalResult inputs(MatrixContract contract);
+  void inputs(MatrixWindowContract window);
+  LogicalResult decodedInputs(Operation &dot);
+  void output(Operation &dot);
+  LogicalResult plan(MatrixPanelKernel kernel);
+};
+
+LogicalResult PanelViews::inputs(MatrixContract contract) {
+  auto lhs = readContractLayout(domain, 0);
+  auto rhs = readContractLayout(domain, 1);
+  if (failed(lhs) || failed(rhs))
+    return failure();
+  auto a = argument(contract.getLhs(), {rows, k}, {1, 3}, lhs->origin,
+                    lhs->axes);
+  auto c = argument(contract.getRhs(), {k, cols}, {3, 2}, rhs->origin,
+                    rhs->axes);
+  bool widen = pack == "f32-panels-per-call";
+  bool pack32 = pack == "vnni-pack32-panels";
+  if (routed) {
+    a.storage = PanelStorage::Members;
+    a.origin = {{PanelCoord::Row, geometry.lhsRowStride}};
+    a.strides = {geometry.lhsRowStride, 1};
+  } else if (widen || domain.hasAttr("cpu.transpose_lhs")) {
+    a.storage = PanelStorage::Left;
+    a.origin.clear();
+    if (contract.getLhsBatchAttr().getInt() >= 0)
+      a.origin.push_back({PanelCoord::Group, m * geometry.lhsRowStride});
+    a.origin.push_back({PanelCoord::Src, geometry.lhsRowStride});
+    a.strides = {geometry.lhsRowStride, 1};
+  }
+  if (widen)
+    a.element = c.element = b.getF32Type();
+  if (!pack.empty()) {
+    int64_t packedDepth = pack32 || pack == "signed-dot4-panels"
+                              ? geometry.rhsStorageDepth
+                              : k;
+    c.storage = PanelStorage::Right;
+    c.origin.clear();
+    if (contract.getRhsBatchAttr().getInt() >= 0)
+      c.origin.push_back({PanelCoord::Group,
+                          static_cast<int64_t>(llvm::divideCeil(n, nr)) *
+                              packedDepth * nr});
+    c.origin.push_back({PanelCoord::ColumnTile, packedDepth * nr});
+    c.strides = {nr, 1};
+    if (auto width = domain.getAttrOfType<IntegerAttr>("cpu.rhs_panel_columns")) {
+      int64_t columns = width.getInt();
+      c.extents = {k, nr / columns, columns};
+      c.axes = {3, 2, 4};
+      c.strides = {columns, k * columns, 1};
+    }
+  }
+  if (pack32) {
+    int64_t group = geometry.rhsReductionGroup;
+    a.extents = {rows, k / group, group};
+    a.axes = {1, 3, 4};
+    a.strides = {a.strides[0], group, 1};
+    c.extents = {k / group, cols, group};
+    c.axes = {3, 2, 4};
+    c.strides = {nr * group, group, 1};
+  }
+  params.push_back(std::move(a));
+  params.push_back(std::move(c));
+  return success();
+}
+
+void PanelViews::inputs(MatrixWindowContract window) {
+  auto a = argument(window.getLhs(), {rows, k}, {1, 3},
+                    {PanelCoord::Batch, PanelCoord::ChunkTimesK,
+                     PanelCoord::Head, PanelCoord::Src},
+                    {3, 1});
+  PanelParameter c{window.getRhs(),
+                   window.getMap().front().back().getOperand(0).getType(),
+                   {k, cols}, {3, 2}, {n, 1},
+                   {{PanelCoord::Group, k * n}, {PanelCoord::Col, 1}},
+                   PanelStorage::Right};
+  if (pack == "mapped-f32-panels") {
+    a.element = c.element = b.getF32Type();
+    a.storage = PanelStorage::Left;
+    a.origin = {{PanelCoord::Group, m * k}, {PanelCoord::Src, k}};
+    a.strides = {k, 1};
+  }
+  params.push_back(std::move(a));
+  params.push_back(std::move(c));
+}
+
+LogicalResult PanelViews::decodedInputs(Operation &dot) {
+  bool quant = isa<MatrixQuantContract>(dot);
+  if (quant) {
+    StringRef format = cast<MatrixQuantContract>(dot).getFormat();
+    const auto *spec = kir::lookupQuantFormat(format);
+    if (!spec || spec->roleLayout != kir::QuantRoleLayout::BlockScaledPair)
+      return dot.emitError("unsupported software-quantized CPU contraction");
+  }
+  params.push_back({dot.getOperand(0), b.getF32Type(), {rows, k}, {1, 3},
+                    {k, 1}, {{PanelCoord::Src, k}}, PanelStorage::Left,
+                    false, 0});
+  bool blocked = quant || pack == "decoded-mx8-panels";
+  int64_t rhsStride = blocked ? nr : n;
+  OriginTerm rhsOrigin = blocked
+                             ? OriginTerm{PanelCoord::ColumnTile, k * nr}
+                             : OriginTerm{PanelCoord::Col, 1};
+  params.push_back({dot.getOperand(2), b.getF32Type(), {k, cols}, {3, 2},
+                    {rhsStride, 1}, {rhsOrigin}, PanelStorage::Right});
+  return success();
+}
+
+void PanelViews::output(Operation &dot) {
+  Value dst = domain.getOperand(0);
+  auto dstType = cast<MemRefType>(dst.getType());
+  int rank = dstType.getRank();
+  for (Value bias : MatrixEpilogue(domain).biases())
+    params.push_back(
+        rank == 1 ? argument(bias, {rows}, {1}, {PanelCoord::Dest}, {0})
+                  : argument(bias, {cols}, {2}, {PanelCoord::Col}, {0}));
+
+  PanelParameter output;
+  if (isa<MatrixWindowContract>(dot))
+    output = argument(dst, {rows, cols}, {1, 2},
+                      {PanelCoord::Batch, PanelCoord::Chunk, PanelCoord::Head,
+                       PanelCoord::Dest, PanelCoord::Col}, {3, 4});
+  else if (routed)
+    output = {dst, panelArgumentElement(fn, dst), {rows, cols}, {1, 2}, {nr, 1}, {},
+              PanelStorage::PrivateOutput, true,
+              mr * nr * dstType.getElementTypeBitWidth() / 8};
+  else if (rank == 1)
+    output = argument(dst, {rows}, {1}, {PanelCoord::Dest}, {0});
+  else if (rank == 2)
+    output = argument(dst, {rows, cols}, {1, 2}, {PanelCoord::Dest, PanelCoord::Col},
+                      {0, 1});
+  else
+    output = argument(dst, {rows, cols}, {1, 2},
+                      {PanelCoord::Group, PanelCoord::Dest, PanelCoord::Col},
+                      {1, 2});
+  output.writes = true;
+  params.push_back(std::move(output));
+}
+
+LogicalResult PanelViews::plan(MatrixPanelKernel kernel) {
+  Operation &dot = calculation(domain);
+  if (k || kernel == MatrixPanelKernel::RegisterBlock) {
+    if (auto contract = dyn_cast<MatrixContract>(dot)) {
+      if (failed(inputs(contract)))
+        return failure();
+    } else if (auto window = dyn_cast<MatrixWindowContract>(dot)) {
+      inputs(window);
+    } else if (isa<MatrixScaledContract>(dot) ||
+               (isa<MatrixQuantContract>(dot) && pack == "decoded-f32-panels")) {
+      if (failed(decodedInputs(dot)))
+        return failure();
+    } else {
+      return dot.emitError("unsupported CPU panel contraction");
+    }
+  }
+  output(dot);
+  return success();
+}
+} // namespace
+
+namespace {
+void assumePanelShape(OpBuilder &b, Location loc, Operation &domain,
+                      Value rows, Value columns) {
+  auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
+  std::array<Value, 2> dimensions{rows, columns};
+  for (auto [value, bound] : llvm::zip_equal(
+           dimensions, tile.asArrayRef().take_front(2))) {
+    if (bound <= 0)
+      continue;
+    for (int64_t limit : {int64_t(0), bound}) {
+      auto constant = b.create<arith::ConstantIndexOp>(loc, limit);
+      Value condition = b.create<arith::CmpIOp>(loc, limit ? arith::CmpIPredicate::sle
+                                                         : arith::CmpIPredicate::sgt, value, constant);
+      b.create<LLVM::AssumeOp>(loc, condition);
+    }
+  }
+}
+
+Value rowSubview(OpBuilder &b, Location loc, Value source, Value row, Value columns) {
+  auto type = cast<MemRefType>(source.getType());
+  auto zero = b.getIndexAttr(0), one = b.getIndexAttr(1);
+  OpFoldResult width = type.isDynamicDim(1) ? OpFoldResult(columns) : b.getIndexAttr(type.getDimSize(1));
+  SmallVector<OpFoldResult> offsets{row, zero}, sizes{one, width}, strides{one, one};
+  auto result = memref::SubViewOp::inferRankReducedResultType(type.getShape().drop_front(),
+                                                              type, offsets, sizes, strides);
+  return b.create<memref::SubViewOp>(loc, cast<MemRefType>(result), source, offsets, sizes, strides);
+}
+
+void materializeSoftwarePanel(OpBuilder &b, Location loc, Block &body,
+                              ArrayRef<PanelParameter> views, Operation &domain) {
+  SmallVector<Value> panels;
+  for (const auto &view : views)
+    panels.push_back(body.addArgument(view.type(), loc));
+  Value rows = body.addArgument(b.getIndexType(), loc);
+  Value columns = body.addArgument(b.getIndexType(), loc);
+  assumePanelShape(b, loc, domain, rows, columns);
+  auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
+  auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
+  int64_t depth = extents[2];
+  unsigned firstBias = depth == 0 ? 0 : 2;
+  Type accumulator = b.getF32Type();
+  if (depth != 0) {
+    if (views[0].element.isInteger(8))
+      accumulator = b.getI32Type();
+  } else if (auto contract = dyn_cast<MatrixContract>(calculation(domain))) {
+    auto fn = domain.getParentOfType<func::FuncOp>();
+    if (panelArgumentElement(fn, contract.getLhs()).isSignlessInteger(8))
+      accumulator = b.getI32Type();
+  }
+  auto index = [&](int64_t n) { return b.create<arith::ConstantIndexOp>(loc, n); };
+  bool columnAxis = views.back().axes.size() == 2;
+  int64_t n = columnAxis ? views.back().type().getDimSize(1) : 1;
+  auto rowCarrier = [&](Type element) {
+    return RankedTensorType::get(
+        {n}, element,
+        PanelEncodingAttr::get(b.getContext(), b.getDenseI64ArrayAttr({2})));
+  };
+  MatrixEpilogue epilogue(domain);
+  auto write = [&](OpBuilder &b, Value acc, Value row, Value column) {
+    Value biasIndex = columnAxis ? column : row;
+    bool scalar = bool(biasIndex);
+    Value updated = epilogue.apply(
+        b, loc, acc,
+        [&](unsigned i) -> Value {
+          unsigned slot = firstBias + i;
+          Type element = views[slot].element;
+          if (scalar)
+            return b.create<memref::LoadOp>(loc, panels[slot], biasIndex);
+          return b.create<bufferization::ToTensorOp>(loc, rowCarrier(element), panels[slot]);
+        },
+        [&](Type element) -> Type { return scalar ? element : rowCarrier(element); });
+    SmallVector<Value, 2> coordinates{row};
+    if (column)
+      coordinates.push_back(column);
+    if (isa<RankedTensorType>(updated.getType())) {
+      Value dest = rowSubview(b, loc, panels.back(), row, columns);
+      b.create<bufferization::MaterializeInDestinationOp>(loc, Type{}, updated, dest, false, true);
+    } else {
+      b.create<memref::StoreOp>(loc, updated, panels.back(), coordinates);
+    }
+  };
+
+  Value zero = index(0), one = index(1);
+  Value endK = depth ? index(depth) : Value{};
+  bool pairRows = depth && (views[0].element.isF32() || views[0].element.isInteger(8)) &&
+                  matrixRouting(domain).offsetsSlot < 0 && extents[0] % 2 == 0 && n > 0;
+  int64_t rowGroup = pairRows ? std::min<int64_t>(tile[0], 2) : 1;
+  auto vector = rowCarrier(accumulator);
+  scf::buildLoopNest(b, loc, zero, rows, depth ? index(rowGroup) : one,
+      [&](OpBuilder &b, Location loc, ValueRange rowIv) {
+    Value row = rowIv.front();
+    Value seed = b.create<arith::ConstantOp>(loc, b.getZeroAttr(accumulator));
+    if (!depth) {
+      if (columnAxis)
+        scf::buildLoopNest(b, loc, zero, columns, one, [&](OpBuilder &inner, Location, ValueRange col) {
+          write(inner, seed, row, col.front());
+        });
+      else
+        write(b, seed, row, {});
+      return;
+    }
+    ValueRange dynamicColumns = ShapedType::isDynamic(n) ? ValueRange(columns) : ValueRange{};
+    Value initial = b.create<tensor::SplatOp>(loc, seed, vector, dynamicColumns);
+    SmallVector<Value, 2> rowCoordinates{row};
+    if (rowGroup == 2)
+      rowCoordinates.push_back(b.create<arith::AddIOp>(loc, row, b.create<arith::ConstantIndexOp>(loc, 1)));
+    SmallVector<Value, 2> init(rowGroup, initial);
+    auto reduction = scf::buildLoopNest(b, loc, zero, endK, one, init,
+        [&](OpBuilder &b, Location loc, ValueRange ivs, ValueRange accumulators) {
+          Value k = ivs.front();
+          Value right = b.create<bufferization::ToTensorOp>(
+              loc, rowCarrier(views[1].element), rowSubview(b, loc, panels[1], k, columns));
+          Value bWide = convertMatrixElement(b, loc, right, vector);
+          SmallVector<Value> next;
+          for (auto [r, acc] : llvm::zip_equal(rowCoordinates, accumulators)) {
+            Value left = b.create<memref::LoadOp>(loc, panels[0], ValueRange{r, k});
+            Value aWide = convertMatrixElement(b, loc, left, accumulator);
+            Value scale = b.create<tensor::SplatOp>(loc, aWide, vector, dynamicColumns);
+            if (isa<FloatType>(accumulator)) {
+              Value product = b.create<arith::MulFOp>(loc, bWide, scale);
+              next.push_back(b.create<arith::AddFOp>(loc, acc, product));
+            } else {
+              Value product = b.create<arith::MulIOp>(loc, bWide, scale);
+              next.push_back(b.create<arith::AddIOp>(loc, acc, product));
+            }
+          }
+          return next;
+        });
+    for (auto [r, acc] : llvm::zip_equal(rowCoordinates, reduction.results))
+      write(b, acc, r, {});
+  });
+  b.create<end>(loc);
+}
+} // namespace
+
+static LogicalResult materializeMatrixPanelEngines(func::FuncOp fn,
+                                                    MatrixPanelKernel kernel, ArrayRef<PanelParameter> views) {
+  auto *task = findMatrixTask(fn);
+  if (!task)
+    return success();
+  Block &taskBody = task->getRegion(0).front();
+  if (!taskBody.getOps<BoundPanel>().empty())
+    return success();
+  Operation &domain = taskBody.front();
+  auto implementation = domain.getAttrOfType<StringAttr>("cpu.implementation");
+  if (!implementation)
+    return success();
+  auto engine = matrixEngine(domain);
+  bool brgemm = engine == MatrixEngine::Brgemm;
+  Type brgemmType = brgemmElementType(domain);
+  if (brgemm && !brgemmType)
+    return domain.emitError("BRGeMM requires a bound element type");
+  auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
+  Operation &dot = calculation(domain);
+  bool wholeTile = kernel == MatrixPanelKernel::WholeTile;
+  bool valueProduct = wholeTile && extents[2] && domain.hasAttr("cpu.tile_product");
+  bool vendorFtz = brgemm && brgemmType.isBF16();
+  bool allowFtz = kir::permitsBf16Dot(&dot);
+  if (vendorFtz && !allowFtz && (!wholeTile || valueProduct)) {
+    return dot.emitError("BF16 BRGeMM requires input and output FTZ permission")
+           << " for " << implementation.getValue();
+  }
+
+  Location loc = fn.getLoc();
+  OpBuilder b(taskBody.getTerminator());
+  auto implementationRef = FlatSymbolRefAttr::get(implementation);
+  auto axes = llvm::map_to_vector(views, [&](const PanelParameter &p) -> Attribute {
+    return b.getDenseI64ArrayAttr(p.axes);
+  });
+  auto panel = b.create<BoundPanel>(loc, b.getArrayAttr(axes));
+  Block &body = panel.getBody().emplaceBlock();
+  b.setInsertionPointToStart(&body);
+  if (!wholeTile) {
+    materializeLanePanel(b, domain, views, body);
+    return success();
+  }
+
+  if (!extents[2] || (!valueProduct && engine != MatrixEngine::RegisterFma)) {
+    materializeSoftwarePanel(b, loc, body, views, domain);
+    return success();
+  }
+  const auto &left = views.front(), &right = views[1], &output = views.back();
+  SmallVector<Value> parameters;
+  for (const auto &view : views)
+    parameters.push_back(body.addArgument(view.type(), loc));
+  Value rowsParam = body.addArgument(b.getIndexType(), loc);
+  Value columnsParam = body.addArgument(b.getIndexType(), loc);
+  assumePanelShape(b, loc, domain, rowsParam, columnsParam);
+  MatrixEpilogue epilogue(domain);
+  auto epilogueValue = [&](OpBuilder &b, Value accumulator, auto carrier) {
+    return epilogue.apply(
+        b, loc, accumulator,
+        [&](unsigned i) -> Value {
+          unsigned slot = i + 2;
+          const auto &view = views[slot];
+          if (auto row = dyn_cast<VectorType>(accumulator.getType())) {
+            Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+            return b.create<vector::TransferReadOp>(loc, row.clone(view.element), parameters[slot],
+                zero, b.create<arith::ConstantOp>(loc, b.getZeroAttr(view.element)), ArrayRef<bool>{true});
+          }
+          return parameters[slot];
+        },
+        carrier);
+  };
+  if (engine == MatrixEngine::RegisterFma) {
+    int64_t columns = output.extents[1];
+    auto publishRow = [&](OpBuilder &b, Value row, Value acc) {
+      Value converted = epilogueValue(b, acc, [&](Type element) {
+        return VectorType::get({columns}, element);
+      });
+      Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+      b.create<vector::TransferWriteOp>(loc, converted, parameters.back(), ValueRange{row, zero}, ArrayRef<bool>{true});
+    };
+    return tileRegisterContraction(body, parameters[0], parameters[1],
+        callerTileSizes(domain)[2], publishRow);
+  }
+
+  Value a = b.create<bufferization::ToTensorOp>(loc, panelCarrier(left, left.element), parameters[0]);
+  Value c = b.create<bufferization::ToTensorOp>(loc, panelCarrier(right, right.element), parameters[1]);
+  bool packedReduction = llvm::is_contained(left.axes, 4);
+  Type element = left.element.isInteger(8) ? Type(b.getI32Type())
+                                                     : Type(b.getF32Type());
+  if (!brgemm && !packedReduction && left.element.isInteger(8)) {
+    a = convertMatrixElement(b, loc, a, panelCarrier(left, element));
+    c = convertMatrixElement(b, loc, c, panelCarrier(right, element));
+  }
+  auto reductionAxes = packedReduction ? b.getDenseI64ArrayAttr({3, 4})
+                                        : b.getDenseI64ArrayAttr({3});
+  auto result = b.create<PanelContract>(
+      loc, panelCarrier(output, element), a, c, reductionAxes, TypeAttr::get(element),
+      b.getI32IntegerAttr(static_cast<int32_t>(engine)), implementationRef,
+      b.getBoolAttr((vendorFtz || engine == MatrixEngine::MatrixBFloat) && allowFtz));
+  Value converted = epilogueValue(b, result, [&](Type element) {
+    return panelCarrier(output, element);
+  });
+  b.create<bufferization::MaterializeInDestinationOp>(loc, Type{}, converted, parameters.back(), false, true);
+  b.create<end>(loc);
+  return success();
+}
+
+void bindMatrixBody(
+    OpBuilder &b, Region &region, ValueRange arguments) {
+  Block &body = region.front();
+  IRMapping mapping;
+  mapping.map(body.getArguments(), arguments);
+  for (Operation &op : body.without_terminator()) {
+    b.clone(op, mapping);
+  }
+}
+
+LogicalResult materializeMatrixSchedule(func::FuncOp fn, const MatrixMachine *matrix) {
+  Operation *task = findMatrixTask(fn);
+  if (!task)
+    return success();
+  auto &taskBody = task->getRegion(0).front();
+  auto &domain = taskBody.front();
+  if (!domain.hasAttr("cpu.implementation") || !taskBody.getOps<HostSchedule>().empty())
+    return success();
+  auto kernel = bindMatrixPanelKernel(domain, matrix);
+  OpBuilder builder(taskBody.getTerminator());
+  PanelViews views{fn, domain, builder};
+  bool independentPacking = matrix && matrix->independentPackingTeams;
+  if (failed(materializePanelPreparations(fn, matrix && matrix->useStreamTailSpan)))
+    return failure();
+  materializeHostPreparations(fn, independentPacking);
+  if (failed(views.plan(kernel)) ||
+      failed(materializeMatrixPanelEngines(fn, kernel, views.params)))
+    return failure();
+  return materializeMatrixHostSchedule(fn, independentPacking, kernel, views.params);
+}
+
+LogicalResult bindMatrixExecutable(func::FuncOp fn, const MatrixMachine *matrix) {
+  auto *task = findMatrixTask(fn);
+  if (!task)
+    return fn.emitError("expected a CPU matrix task");
+  if (failed(materializeMatrixSchedule(fn, matrix)))
+    return failure();
+  Block &body = task->getRegion(0).front();
+  auto domain = cast<MatrixDomain>(body.front());
+  auto implementation = domain->getAttrOfType<StringAttr>("cpu.implementation");
+  if (!implementation)
+    return domain.emitError("missing bound CPU matrix implementation");
+  auto panel = *body.getOps<BoundPanel>().begin();
+  auto host = *body.getOps<HostSchedule>().begin();
+  Operation &dot = calculation(*domain);
+  auto packing = domain->getAttrOfType<StringAttr>("cpu.packing");
+  OpBuilder b(&fn.front().front());
+  Location loc = fn.getLoc();
+  OperationState state(loc, MatrixExecutable::getOperationName());
+  state.addAttribute("extents", domain->getAttr("cpu.extents"));
+  state.addAttribute("tile", domain->getAttr("cpu.output_tile"));
+  state.addAttribute("implementation", FlatSymbolRefAttr::get(implementation));
+  state.addAttribute("engine", b.getI32IntegerAttr(static_cast<int32_t>(matrixEngine(*domain))));
+  state.addAttribute("denormal_mode", b.getStringAttr(kir::getDenormalFpMath(&dot)));
+  state.addAttribute("rounds_bf16", b.getBoolAttr(MatrixEpilogue(*domain).roundsBf16()));
+  MatrixBuffers(fn).addHostRequirements(state, dot,
+                                         packing ? packing.getValue() : StringRef{});
+  state.addAttribute("axes", panel.getAxesAttr());
+  state.addRegion()->takeBody(panel.getBody());
+  state.addRegion()->takeBody(host.getBody());
+  auto executable = cast<MatrixExecutable>(b.create(state));
+
+  SmallVector<Operation *> old;
+  for (Operation &op : fn.front())
+    if (&op != executable.getOperation() && !isa<func::ReturnOp>(op))
+      old.push_back(&op);
+  for (Operation *op : llvm::reverse(old))
+    op->erase();
+  return success();
+}
+
+void addMatrixHostRequirements(OperationState &state, MatrixExecutable executable) {
+  for (StringRef name : {"uses_bf16_math", "uses_f16_math", "uses_mx8_math",
+                         "uses_u16_pack_transpose", "uses_minimumf", "quant_formats"})
+    if (Attribute attr = executable->getAttr(name))
+      state.addAttribute(name, attr);
+}
+
+Value PanelAddressBindings::bind(OpBuilder &b, const PanelParameter &view, unsigned slot) const {
+  Location loc = view.source.getLoc();
+  HostBuilder arithmetic(b, loc);
+  if (view.storage == PanelStorage::PrivateOutput) {
+    auto count = view.privateBytes / (view.element.getIntOrFloatBitWidth() / 8);
+    return b.create<memref::AllocaOp>(loc, MemRefType::get({count / view.strides.front(), view.strides.front()}, view.element),
+                                      b.getI64IntegerAttr(64));
+  }
+  Value base = view.storage == PanelStorage::Argument
+                   ? arguments[cast<BlockArgument>(view.source).getArgNumber()]
+                   : workspace[static_cast<unsigned>(view.storage) - 1];
+  SmallVector<int64_t> strides;
+  SmallVector<Value> coordinates;
+  if (streamLeft && slot < 2) {
+    base = slot == 0 ? streamLeft : streamRight;
+    if (slot == 1) {
+      coordinates.push_back(streamBegin ? arithmetic.sub(streamColumn, streamBegin)
+                                        : streamColumn);
+      strides.push_back(view.extents.front() * origin.tileWidth);
+    }
+  } else {
+    for (auto [coord, stride] : view.origin) {
+      coordinates.push_back(origin.coordinate(arithmetic, coord));
+      strides.push_back(stride);
+    }
+  }
+  OpFoldResult offset = b.getIndexAttr(0);
+  if (!coordinates.empty()) {
+    auto map = makeStridedLinearLayoutMap(strides, 0, b.getContext());
+    offset = b.create<affine::AffineApplyOp>(loc, map, coordinates).getResult();
+  }
+  SmallVector<OpFoldResult> sizes, steps;
+  for (auto [extent, axis, stride] : llvm::zip_equal(view.extents, view.axes, view.strides)) {
+    sizes.push_back(extent < 0 ? OpFoldResult(axis == 1 ? liveRows : liveColumns)
+                               : b.getIndexAttr(extent));
+    steps.push_back(b.getIndexAttr(stride));
+  }
+  auto bound = b.create<memref::ReinterpretCastOp>(loc, base, offset, sizes, steps);
+  if (!view.writes)
+    bound->setAttr("cpu.readonly", b.getUnitAttr());
+  if (bound.getType().getElementType() != view.element)
+    bound->setAttr("cpu.abi_element", TypeAttr::get(view.element));
+  return bound;
+}
+
+namespace {
+PackedPanelGeometry planPackedPanelGeometry(Operation &domain, Operation &dot) {
+  int64_t depth = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents")[2];
+  auto attr = domain.getAttrOfType<StringAttr>("cpu.packing");
+  StringRef packing = attr ? attr.getValue() : StringRef{};
+  PackedPanelGeometry geometry{depth, depth, 1};
+  if (packing == "f32-panels-per-call" &&
+      (!domain.hasAttr("cpu.route_storage") || matrixEngine(domain) == MatrixEngine::RegisterFma))
+    geometry.lhsRowStride = paddedLhsPanelStride(depth);
+  if (packing == "signed-dot4-panels") {
+    // A packed RHS tile ends with one 32-bit correction per output column.
+    geometry.rhsStorageDepth += 4;
+    geometry.rhsReductionGroup = 4;
+  } else if (packing == "vnni-pack32-panels") {
+    auto elem = cast<MemRefType>(dot.getOperand(1).getType()).getElementType();
+    geometry.rhsReductionGroup = elem.isInteger(8) ? 4 : 2;
+    geometry.rhsStorageDepth =
+        llvm::alignTo(depth, geometry.rhsReductionGroup);
+  }
+  return geometry;
+}
+} // namespace
+
+void bindPackedPanelGeometry(Operation &domain, Operation &dot, Builder &b) {
+  auto geometry = planPackedPanelGeometry(domain, dot);
+  domain.setAttr("cpu.lhs_panel_row_stride",
+                 b.getI64IntegerAttr(geometry.lhsRowStride));
+  domain.setAttr("cpu.rhs_panel_storage_depth",
+                 b.getI64IntegerAttr(geometry.rhsStorageDepth));
+  domain.setAttr("cpu.rhs_panel_reduction_group",
+                 b.getI64IntegerAttr(geometry.rhsReductionGroup));
+}
+
+PackedPanelGeometry readPackedPanelGeometry(Operation &domain) {
+  auto row = domain.getAttrOfType<IntegerAttr>("cpu.lhs_panel_row_stride");
+  auto depth = domain.getAttrOfType<IntegerAttr>("cpu.rhs_panel_storage_depth");
+  auto group = domain.getAttrOfType<IntegerAttr>("cpu.rhs_panel_reduction_group");
+  if (row && depth && group)
+    return {row.getInt(), depth.getInt(), group.getInt()};
+  // CPU checkpoints produced before these attributes used the same packing
+  // contract with implicit geometry.
+  return planPackedPanelGeometry(domain, calculation(domain));
+}
+
+namespace {
+bool roundsToBf16(MatrixConvertMatrix op) {
+  return op.getInput().getType().getElementType().isF32() &&
+         op.getResult().getType().getElementType().isBF16();
+}
+} // namespace
+
+MatrixEpilogue::MatrixEpilogue(Operation &domain) {
+  auto &body = cast<MatrixDomain>(domain).getBody().front();
+  auto publish = cast<MatrixPublish>(body.getTerminator()->getPrevNode());
+  Value value = publish.getValues();
+  while (Operation *op = value.getDefiningOp()) {
+    if (!isa<MatrixAddColumns, MatrixConvertMatrix>(op))
+      break;
+    steps.push_back(op);
+    value = op->getOperand(0);
+  }
+  std::reverse(steps.begin(), steps.end());
+}
+
+SmallVector<Value> MatrixEpilogue::biases() const {
+  SmallVector<Value> values;
+  for (Operation *op : steps)
+    if (auto add = dyn_cast<MatrixAddColumns>(op))
+      values.push_back(add.getBias());
+  return values;
+}
+
+bool MatrixEpilogue::roundsBf16() const {
+  return llvm::any_of(steps, [](Operation *op) {
+    auto convert = dyn_cast<MatrixConvertMatrix>(op);
+    return convert && roundsToBf16(convert);
+  });
+}
+
+Value MatrixEpilogue::apply(
+    OpBuilder &b, Location loc, Value value,
+    llvm::function_ref<Value(unsigned)> loadBias,
+    llvm::function_ref<Type(Type)> carrier) const {
+  unsigned bias = 0;
+  for (Operation *op : steps) {
+    if (isa<MatrixAddColumns>(op)) {
+      Value column = loadBias(bias++);
+      if (isa<MemRefType>(column.getType()))
+        value = b.create<MatrixAddColumns>(loc, value.getType(), value, column);
+      else if (isa<FloatType>(getElementTypeOrSelf(value.getType())))
+        value = b.create<arith::AddFOp>(loc, value, column);
+      else
+        value = b.create<arith::AddIOp>(loc, value, column);
+    } else {
+      auto convert = cast<MatrixConvertMatrix>(op);
+      Type result = carrier(convert.getResult().getType().getElementType());
+      value = convertMatrixElement(b, loc, value, result);
+    }
+  }
+  return value;
+}
+
+MatrixRouting matrixRouting(Operation &domain) {
+  MatrixRouting result;
+  auto fn = domain.getParentOfType<func::FuncOp>();
+  auto &dot = calculation(domain);
+  auto slot = [](Value v) { return cast<BlockArgument>(v).getArgNumber(); };
+  if (Value offsets = kir::contractOffsets(dot)) {
+    result.offsetsSlot = slot(offsets);
+    result.offsetsStride =
+        fn.getArgAttrOfType<DenseI64ArrayAttr>(slot(offsets), "cpu.strides")[0];
+  }
+  if (Value routes = kir::contractRoutes(dot)) {
+    result.routesSlot = slot(routes);
+    result.routesStride =
+        fn.getArgAttrOfType<DenseI64ArrayAttr>(slot(routes), "cpu.strides")[0];
+    result.multiplicity = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+        slot(domain.getOperand(0)), "cpu.shape")[1];
+  }
+  return result;
+}
+
+std::pair<Value, Value> routedPanel(HostBuilder &host, Value lo, Value hi,
+                                   Value tileOffset, Value routeCount) {
+  auto zero = host.index(0), one = host.index(1);
+  auto neg = [&](Value v) { return host.cmp(arith::CmpIPredicate::slt, v, zero); };
+  Block *parts = host.loop(host.select(neg(lo), zero, one),
+                           host.select(neg(hi), one, host.index(2)), one);
+  host.enter(parts);
+  Value wrapped = host.cmp(arith::CmpIPredicate::eq, parts->getArgument(0), zero);
+  Value start = host.select(wrapped, host.add(routeCount, lo),
+                            host.select(neg(lo), zero, lo));
+  Value end = host.select(wrapped, host.add(routeCount, host.min(hi, zero)), hi);
+  Value row = host.add(start, tileOffset);
+  host.enter(host.guard(host.cmp(arith::CmpIPredicate::slt, row, end)));
+  return {row, end};
+}
+
+MatrixBuffers::MatrixBuffers(func::FuncOp fn) {
+  for (auto &op : fn.front()) {
+    if (isa<AllocBuffer>(op))
+      allocations.push_back(&op);
+    else if (isa<ReleaseBuffer>(op))
+      releases.push_back(&op);
+    else if (auto prep = dyn_cast<PreparePanels>(op)) {
+      preparations.push_back(&op);
+      auto kind = prep.getKind();
+      if (kind == "widen-lhs-f32")
+        streamLeft = &op;
+      if (kind == "widen-pack-rhs-f32")
+        streamRight = &op;
+    }
+  }
+}
+
+void bindWorkspaceLifetime(func::FuncOp fn, bool stream) {
+  Builder b(fn.getContext());
+  SmallVector<Value> cleanup;
+  SmallVector<int64_t> cleanupSlots;
+  for (auto &op : fn.front()) {
+    if (auto alloc = dyn_cast<AllocBuffer>(op)) {
+      int64_t slot = llvm::StringSwitch<int64_t>(alloc.getRole())
+                         .Case("lhs-panels", 0)
+                         .Case("rhs-panels", 1)
+                         .Case("routed-lhs", 2)
+                         .Default(3);
+      alloc.setWorkspaceSlotAttr(b.getI64IntegerAttr(slot));
+      Type storage = b.getIntegerType(alloc.getElementBytes() == 2 ? 16 : 8,
+                                      /*isSigned=*/false);
+      if (alloc.getElementBytes() == 4)
+        storage = b.getF32Type();
+      alloc.setStorageTypeAttr(TypeAttr::get(storage));
+      if (stream && slot < 2) {
+        alloc.setStreamLocalAttr(b.getUnitAttr());
+        continue;
+      }
+      alloc.getCleanupMutable().assign(cleanup);
+      if (!cleanupSlots.empty())
+        alloc.setCleanupSlotsAttr(b.getDenseI64ArrayAttr(cleanupSlots));
+      if (alloc.getPlacement() == "heap") {
+        cleanup.push_back(alloc.getBuffer());
+        cleanupSlots.push_back(slot);
+      }
+    } else if (auto release = dyn_cast<ReleaseBuffer>(op)) {
+      auto alloc = release.getBuffer().getDefiningOp<AllocBuffer>();
+      release.setWorkspaceSlotAttr(alloc.getWorkspaceSlotAttr());
+    }
+  }
+}
+
+MatrixWorkspace MatrixBuffers::bindWorkspace(OpBuilder &b) const {
+  MatrixWorkspace workspace;
+  for (auto *op : allocations) {
+    auto alloc = cast<AllocBuffer>(op);
+    if (alloc.getStreamLocal())
+      continue;
+    auto bound = cast<AllocBuffer>(b.clone(*op, workspace.binding));
+    Value ptr = bound.getBuffer();
+    int64_t slot = *alloc.getWorkspaceSlot();
+    workspace.slots[slot] = ptr;
+    if (alloc.getPlacement() == "heap") {
+      workspace.heapBuffers.push_back(ptr);
+      workspace.heapSlots.push_back(slot);
+    }
+  }
+  return workspace;
+}
+
+void MatrixBuffers::releaseWorkspace(OpBuilder &b,
+                                     MatrixWorkspace &workspace) const {
+  for (auto *op : releases)
+    if (workspace.binding.contains(cast<ReleaseBuffer>(op).getBuffer()))
+      b.clone(*op, workspace.binding);
+}
+
+void MatrixBuffers::addHostRequirements(OperationState &hfnState,
+                                        Operation &dot,
+                                        StringRef packing) const {
+  Builder b(dot.getContext());
+  auto inputType = [](Value v) {
+    return cast<ShapedType>(v.getType()).getElementType();
+  };
+  bool needsWidening = packing == "mapped-right-per-call" ||
+                       packing == "mapped-f32-panels" ||
+                       packing == "f32-panels-per-call";
+  bool usesBf16Math = needsWidening && inputType(dot.getOperand(0)).isBF16();
+  bool usesF16Math = needsWidening && inputType(dot.getOperand(0)).isF16();
+  bool usesMx8Math = packing == "decoded-f32-per-call" ||
+                     packing == "decoded-mx8-panels";
+  bool usesU16PackTranspose = false;
+  SmallVector<Attribute, 4> quantFormatAttrs;
+  for (Operation *pop : preparations) {
+    StringRef pk = pop->getAttrOfType<StringAttr>("kind").getValue();
+    if (pk == "widen-lhs-f32") {
+      Type dt = inputType(pop->getOperand(0));
+      if (dt.isBF16())
+        usesBf16Math = true;
+      else if (dt.isF16())
+        usesF16Math = true;
+    } else if (pk == "transpose-lhs-u16" ||
+               (pk == "pack-rhs-panels" && pop->hasAttr("cpu.transpose_panel"))) {
+      usesU16PackTranspose |= cast<MemRefType>(pop->getOperand(0).getType())
+                                  .getElementTypeBitWidth() == 16;
+    }
+    if (auto fmt = pop->getAttrOfType<StringAttr>("format")) {
+      if (!llvm::is_contained(quantFormatAttrs, Attribute(fmt)))
+        quantFormatAttrs.push_back(fmt);
+    }
+  }
+
+  hfnState.addAttribute("uses_bf16_math", b.getBoolAttr(usesBf16Math));
+  if (dot.walk([](arith::MinimumFOp) { return WalkResult::interrupt(); })
+          .wasInterrupted())
+    hfnState.addAttribute("uses_minimumf", b.getUnitAttr());
+  hfnState.addAttribute("uses_f16_math", b.getBoolAttr(usesF16Math));
+  hfnState.addAttribute("uses_mx8_math", b.getBoolAttr(usesMx8Math));
+  hfnState.addAttribute("uses_u16_pack_transpose",
+                        b.getBoolAttr(usesU16PackTranspose));
+  if (!quantFormatAttrs.empty())
+    hfnState.addAttribute("quant_formats", b.getArrayAttr(quantFormatAttrs));
+}
+
+Value PanelHost::input(unsigned i) const {
+  return arguments[cast<BlockArgument>(prep.getOperand(i)).getArgNumber()];
+}
+DenseI64ArrayAttr PanelHost::strides(unsigned i) const {
+  return prep.getParentOfType<func::FuncOp>()
+      .getArgAttrOfType<DenseI64ArrayAttr>(
+          cast<BlockArgument>(prep.getOperand(i)).getArgNumber(),
+          "cpu.strides");
+}
+Type PanelHost::element(unsigned i) const {
+  return cast<MemRefType>(prep.getOperand(i).getType()).getElementType();
+}
+Type PanelHost::inputStorage() const {
+  return element(0).isF32() ? Type(b.getF32Type())
+                            : Type(b.getIntegerType(16, false));
+}
+void PanelHost::widenInput(Value destIndex, Value source, Value sourceIndex) {
+  auto type = element(0);
+  host.element(b.getF32Type(), dest, destIndex, type, source, sourceIndex);
+}
+void PanelHost::mappedWindow(Block *group, DenseI64ArrayAttr outputShape,
+                             bool staticScratch) {
+  Location loc = prep.getLoc();
+  Type f32Ty = b.getF32Type();
+
+  int64_t H = std::max<int64_t>(1, outputShape[2]);
+  int64_t chunks = std::max<int64_t>(1, outputShape[1]);
+  int64_t hg = prep.getAttrOfType<IntegerAttr>("head_group").getInt();
+  auto idxVal = [&](unsigned idx, ArrayRef<Value> coords) -> Value {
+    auto st = strides(idx);
+    Value acc = zero;
+    for (auto [ax, cv] : llvm::enumerate(coords))
+      if (st[ax] != 0)
+        acc = host.add(acc, host.mul(cv, host.index(st[ax])));
+    return acc;
+  };
+  host.enter(group);
+  Value gIv = group->getArgument(0);
+  Value headV = host.rem(gIv, host.index(H));
+  Value chunkV = host.rem(host.div(gIv, host.index(H)), host.index(chunks));
+  Value batchV = host.div(host.div(gIv, host.index(H)), host.index(chunks));
+  Value groupV = host.div(headV, host.index(hg));
+
+  auto &srcBb = prep.getRegion(0).front();
+  Type inputElement = srcBb.getArgument(0).getType();
+  Operation *term = srcBb.getTerminator();
+  auto kCut = intentdsl::cpu::panelMapCut(prep);
+  bool canFissionK = !kCut.empty();
+
+  Value ld3 =
+      host.load(input(2), idxVal(2, {batchV, headV, chunkV, host.index(k - 1)}),
+                f32Ty, srcBb.getArgument(3).getType());
+  auto loadInvariants = [&](IRMapping &mapping, Value row) {
+    for (unsigned arg : {1u, 2u}) {
+      auto value =
+          host.load(input(arg), idxVal(arg, {batchV, headV, chunkV, row}),
+                    f32Ty, srcBb.getArgument(arg).getType());
+      mapping.map(srcBb.getArgument(arg), value);
+    }
+    mapping.map(srcBb.getArgument(3), ld3);
+    for (auto &op : srcBb.without_terminator())
+      if (!op.hasAttr("cpu.panel_column"))
+        b.clone(op, mapping);
+  };
+  SmallVector<Value> buffers;
+  if (canFissionK) {
+    auto type = MemRefType::get({staticScratch ? k : ShapedType::kDynamic}, f32Ty);
+    for (size_t i = 0; i < kCut.size(); ++i)
+      buffers.push_back(b.create<memref::AllocaOp>(
+          loc, type, staticScratch ? ValueRange{} : ValueRange{depth}, b.getI64IntegerAttr(64)));
+    auto *loop = host.loop(zero, depth, one);
+    host.enter(loop);
+    IRMapping first;
+    auto row = loop->getArgument(0);
+    loadInvariants(first, row);
+    for (auto [v, buf] : llvm::zip_equal(kCut, buffers))
+      b.create<memref::StoreOp>(loc, convertMatrixElement(b, loc, first.lookup(v), f32Ty),
+                                buf, ValueRange{row});
+    host.enter(group);
+  }
+  Block *loop = host.loop(zero, depth, one);
+  host.enter(loop);
+  Value row = loop->getArgument(0);
+  IRMapping mapping;
+  if (canFissionK) {
+    mapping.map(srcBb.getArgument(3), ld3);
+    for (auto [v, buf] : llvm::zip_equal(kCut, buffers))
+      mapping.map(v, host.load(buf, row, f32Ty, v.getType()));
+  } else {
+    loadInvariants(mapping, row);
+  }
+  Block *lanes = host.distributedLoop(zero, columns, one, false, true);
+  host.enter(lanes);
+  Value col = lanes->getArgument(0);
+  Value addr =
+      idxVal(0, {batchV, host.add(host.mul(chunkV, depth), row), groupV, col});
+  mapping.map(srcBb.getArgument(0),
+              host.load(input(0), addr, inputElement, inputElement));
+  for (auto &op : srcBb.without_terminator())
+    if (op.hasAttr("cpu.panel_column"))
+      b.clone(op, mapping);
+  Value offset =
+      host.add(host.mul(host.add(host.mul(gIv, depth), row), columns), col);
+  auto element = cast<MemRefType>(dest.getType()).getElementType();
+  Value value = convertMatrixElement(b, loc, mapping.lookup(term->getOperand(0)), element);
+  b.create<memref::StoreOp>(loc, value, dest, ValueRange{offset});
+}
+} // namespace intentdsl::cpu

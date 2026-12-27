@@ -1,0 +1,546 @@
+#include "Rounding.h"
+#include "intentdsl/levels/execution/block/ir/TileExpressions.h"
+#include "intentdsl/levels/execution/block/ir/TileControl.h"
+#include "../ir/TileShape.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
+#include "intentdsl/Compiler/Pipeline.h"
+#include "intentdsl/levels/algorithm/kir/ir/Literal.h"
+#include "intentdsl/levels/algorithm/kir/ir/Storage.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/IR/TypeUtilities.h"
+#include "llvm/ADT/StringExtras.h"
+
+namespace intentdsl::triton_pipeline {
+using namespace intentdsl::compiler;
+using namespace mlir;
+void registerColumnRules(TerminalPrinter &);
+namespace {
+std::string tuple(Type t) {
+  std::vector<std::string> dims;
+  for (auto d : shape(t))
+    dims.push_back(std::to_string(d));
+  return "(" + llvm::join(dims, ",") + (dims.size() == 1 ? "," : "") + ")";
+}
+std::string dtype(Type t) {
+  t = getElementTypeOrSelf(t);
+  if (t.isBF16())
+    return "tl.bfloat16";
+  if (t.isF16())
+    return "tl.float16";
+  if (isa<Float8E5M2Type>(t)) return "tl.float8e5";
+  if (isa<Float8E4M3FNType>(t))
+    return "tl.float8e4nv";
+  if (t.isF64())
+    return "tl.float64";
+  if (t.isF32())
+    return "tl.float32";
+  if (t.isInteger(16))
+    return "tl.int16";
+  if (t.isInteger(32))
+    return "tl.int32";
+  if (t.isIndex() || t.isInteger(64))
+    return "tl.int64";
+  if (t.isInteger(8))
+    return "tl.int8";
+  return "tl.int1";
+}
+bool viewHasFastMath(const LocalOpView &v, arith::FastMathFlags req) {
+  auto attr = v.attrOfType<arith::FastMathFlagsAttr>("fastmath");
+  return attr && bitEnumContainsAll(attr.getValue(), req);
+}
+
+std::string panelCoordinates(const LocalOpView &v, unsigned first) {
+  auto shape = v.attrOfType<DenseI64ArrayAttr>("view_shape");
+  auto offset = [&](unsigned axis) {
+    return "tl.cast(" + v.operand(first + axis).str() + ",tl.int32)";
+  };
+  std::string row = offset(0);
+  for (unsigned axis = 1; axis + 1 < shape.size(); ++axis)
+    row = "(" + row + "*" + std::to_string(shape[axis]) + "+" + offset(axis) + ")";
+  return row + "," + offset(shape.size()-1);
+}
+
+TerminalPrinter tilePrinter() {
+  TerminalPrinter p;
+  registerColumnRules(p);
+  intentdsl::block::TileExpressions leaf{p};
+
+  // Declarative templates
+  p.operations["triton_src.tile_program"] = PrintRule::format("");
+  p.operations["triton_src.paired_mma"] = PrintRule::local(
+      [](const LocalOpView &v, PrintPoint at, PrintContext &p) {
+        if (at == PrintPoint::Enter)
+          p.line(v.result(0) + "," + v.result(1) + " = hg_pair(" + llvm::join(v.operands(), ",") +
+                 "," + std::to_string(shape(v.resultType(0))[0]) + ")");
+        return llvm::Error::success();
+      });
+  p.operations["triton_src.library_gemm"] = PrintRule::format("pass");
+  p.operations["triton_src.tile_pid"] = PrintRule::local(
+      [](const LocalOpView &v, PrintPoint at, PrintContext &p) {
+    if (at != PrintPoint::Enter)
+      return llvm::Error::success();
+    int64_t axis = v.attrOfType<IntegerAttr>("axis").getInt();
+    if (v.attr("block.columns_first"))
+      axis = 1 - axis;
+    p.line(v.result(0) + " = tl.program_id(" + std::to_string(axis) + ").to(tl.int64)");
+    return llvm::Error::success();
+  });
+  p.operations["triton_src.from_le_half"] = PrintRule::format(
+      "$r0 = ($0|($1<<8)).to(tl.uint16).to(tl.float16,bitcast=True).to(tl.float32)");
+  p.operations["arith.minimumf"] = PrintRule::format(
+      "$r0 = tl.minimum($operands,propagate_nan=tl.PropagateNan.ALL)");
+  p.operations["math.absf"] = PrintRule::format("$r0 = tl.abs($0)");
+  p.operations["math.roundeven"] = PrintRule::format("$r0 = libdevice.rint($0)");
+  p.operations["arith.minnumf"] = PrintRule::format("$r0 = tl.minimum($operands)");
+  p.operations["arith.shli"] = PrintRule::format("$r0 = $0<<$1");
+  p.operations["arith.shrsi"] = PrintRule::format("$r0 = $0>>$1");
+  p.operations["arith.maxnumf"] = PrintRule::format("$r0 = tl.maximum($operands)");
+  p.operations["arith.minsi"] = PrintRule::format("$r0 = tl.minimum($operands)");
+  p.operations["arith.maxsi"] = PrintRule::format("$r0 = tl.maximum($operands)");
+  p.operations["arith.subi"] = PrintRule::format("$r0 = $0-$1");
+  p.operations["arith.floordivsi"] = PrintRule::format("$r0 = $0//$1");
+  p.operations["arith.remsi"] = PrintRule::format("$r0 = $0%$1");
+  p.operations["arith.ori"] = PrintRule::format("$r0 = $0|$1");
+  p.operations["arith.xori"] = PrintRule::format("$r0 = $0^$1");
+  p.operations["math.log"] = PrintRule::format("$r0 = tl.log($0)");
+  p.operations["math.exp2"] = PrintRule::format("$r0 = tl.exp2($0)");
+  p.operations["arith.select"] = PrintRule::format("$r0 = tl.where($operands)");
+  p.operations["triton_src.transpose"] = PrintRule::format("$r0 = tl.trans($0)");
+  p.operations["triton_src.scan_sum"] =
+      PrintRule::format("$r0 = tl.cumsum($0,axis=1)");
+  p.operations["triton_src.tile_sort"] =
+      PrintRule::format("$r0 = tl.sort($0,0)");
+  leaf("triton_src.tile_cat", [](const LocalOpView &v) {
+    auto joined = "tl.join(" + llvm::join(v.operands(), ",") + ")";
+    auto transposed = shape(v.resultType(0)).size() == 1
+                          ? "tl.trans(" + joined + ")"
+                          : "tl.permute(" + joined + ",(0,2,1))";
+    return "tl.reshape(" + transposed + "," + tuple(v.resultType(0)) + ")";
+  });
+  leaf("triton_src.tile_half", [](const LocalOpView &v) {
+    auto dims = shape(v.resultType(0));
+    auto axis = std::to_string(v.attrOfType<IntegerAttr>("side").getInt());
+    std::string part = "2," + std::to_string(dims.back());
+    if (dims.size() == 2)
+      part = std::to_string(dims.front()) + "," + part;
+    auto reshaped = "tl.reshape(" + v.operand(0).str() + ",(" + part + "))";
+    auto transposed = dims.size() == 1 ? "tl.trans(" + reshaped + ")"
+                                       : "tl.permute(" + reshaped + ",(0,2,1))";
+    return "tl.split(" + transposed + ")[" + axis + "]";
+  });
+  p.operations["triton_src.tile_run_sum"] = PrintRule::format(
+      "$r0 = tl.associative_scan(($0,$1),0,combine_sorted_run,reverse=({reverse}!=0))[1]");
+  p.operations["triton_src.tile_gather"] =
+      PrintRule::format("$r0 = tl.gather($0,$1,axis={axis})");
+  p.operations["triton_src.tile_histogram"] =
+      PrintRule::format("$r0 = tl.histogram($0,{bins},mask=$1)");
+
+  // Local rules (LocalOpView only)
+  leaf("triton_src.scaled_mma", [](const LocalOpView &v) {
+    auto fmtAttr = v.attrOfType<StringAttr>("format");
+    bool fp4 = fmtAttr && fmtAttr.getValue() == "e2m1";
+    auto fmt = [&](unsigned slot) {
+      if (fp4) return "'e2m1'";
+      return isa<Float8E5M2Type>(getElementTypeOrSelf(v.operandType(slot))) ? "'e5m2'" : "'e4m3'";
+    };
+    std::string lhs =
+        fp4 ? (v.operand(0).str() + ".to(tl.uint8)") : v.operand(0).str();
+    std::string rhs =
+        fp4 ? (v.operand(2).str() + ".to(tl.uint8)") : v.operand(2).str();
+    return ("tl.dot_scaled(" + lhs + "," + v.operand(1).str() +
+            ".to(tl.uint8)," + fmt(0) + "," + rhs + "," + v.operand(3).str() +
+            ".to(tl.uint8)," + fmt(2) + "," + v.operand(4).str() + ")");
+  });
+  leaf("triton_src.reshape", [](const LocalOpView &v) {
+    if (v.attr("triton_src.group_issue"))
+      return v.operand(0).str();
+    return ("tl.reshape(" + v.operand(0) + "," + tuple(v.resultType(0)) + ")")
+        .str();
+  });
+  leaf("triton_src.expand_scale", [](const LocalOpView &v) {
+    auto ax = v.attrOfType<IntegerAttr>("axis").getInt();
+    return ("tl.broadcast_to(tl.expand_dims(" + v.operand(0) + "," +
+            std::to_string(ax) + ")," + tuple(v.resultType(0)) + ")")
+        .str();
+  });
+  leaf("triton_src.make_desc", [](const LocalOpView &v) {
+    if (v.attr("triton_src.alternating_panel"))
+      return "hg_bank(" + v.operand(0).str() + ")";
+    if (v.attrOfType<UnitAttr>("triton_src.host"))
+      return v.operand(0).str();
+    auto joinI64 = [](DenseI64ArrayAttr a) {
+      std::vector<std::string> parts;
+      for (int64_t x : a.asArrayRef())
+        parts.push_back(std::to_string(x));
+      return "[" + llvm::join(parts, ",") + "]";
+    };
+    return ("tl.make_tensor_descriptor(" + v.operand(0).str() + ",shape=" +
+            joinI64(v.attrOfType<DenseI64ArrayAttr>("view_shape")) +
+            ",strides=" +
+            joinI64(v.attrOfType<DenseI64ArrayAttr>("view_strides")) +
+            ",block_shape=" +
+            joinI64(v.attrOfType<DenseI64ArrayAttr>("block_shape")) + ")");
+  });
+  leaf("triton_src.desc_read", [](const LocalOpView &v) {
+    if (v.attr("triton_src.group_issue")) {
+      std::string op = v.attr("triton_src.alternating_panel") ? "hg_alternate" : "hg_read";
+      std::string tile = op + "(" + v.operand(0).str() + "," + panelCoordinates(v, 1) + ")";
+      return v.attr("triton_src.held_panel") ? "hg_loaded(" + tile + ")" : tile;
+    }
+    std::vector<std::string> offs;
+    for (unsigned i = 1; i < v.numOperands(); ++i)
+      offs.push_back("tl.cast(" + v.operand(i).str() + ",tl.int32)");
+    return (v.operand(0).str() + ".load([" + llvm::join(offs, ",") + "])");
+  });
+  leaf("triton_src.desc_write", [](const LocalOpView &v) {
+    if (v.attr("triton_src.group_issue"))
+      return "hg_store(" + v.operand(0).str() + "," + panelCoordinates(v, 2) + "," +
+             v.operand(1).str() + ")";
+    std::vector<std::string> offs;
+    for (unsigned i = 2; i < v.numOperands(); ++i)
+      offs.push_back("tl.cast(" + v.operand(i).str() + ",tl.int32)");
+    return (v.operand(0).str() + ".store([" + llvm::join(offs, ",") + "]," +
+            v.operand(1).str() + ")");
+  });
+  leaf("math.exp", [](const LocalOpView &v) {
+    if (viewHasFastMath(v, arith::FastMathFlags::afn))
+      return ("tl.exp2((" + v.operand(0) + ")*1.4426950408889634)").str();
+    // tl.exp on FP32 can itself lower to a single rounded log2(e)
+    // multiply and approximate ex2. The error grows with the exponent
+    // and may cross a later narrow rounding boundary. Request the
+    // ordinary CUDA math function when no approximation was authorized.
+    if (getElementTypeOrSelf(v.resultType(0)).isF32())
+      return ("libdevice.exp(" + v.operand(0) + ")").str();
+    return ("tl.exp(" + v.operand(0) + ")").str();
+  });
+  leaf("triton_src.tile_axis", [](const LocalOpView &v) {
+    if (v.attr("triton_src.group_issue"))
+      return "hg_lanes(" + std::to_string(shape(v.resultType(0))[0]) + ")";
+    return "tl.arange(0," + std::to_string(shape(v.resultType(0))[0]) +
+           ").to(tl.int64)";
+  });
+  leaf("triton_src.drop_unit_owner", [](const LocalOpView &v) {
+    return ("tl.reshape(" + v.operand(0) + "," + tuple(v.resultType(0)) + ")")
+        .str();
+  });
+  leaf("triton_src.tile_prefix", [](const LocalOpView &v) {
+    return ("tl.gather(" + v.operand(0) + ",tl.arange(0," +
+            std::to_string(shape(v.resultType(0))[0]) + "),0)")
+        .str();
+  });
+  leaf("triton_src.tile_address", [](const LocalOpView &v) {
+    auto strides = v.attrOfType<DenseI64ArrayAttr>("strides");
+    auto axes = v.attrOfType<DenseI64ArrayAttr>("projection");
+    auto rank = shape(v.resultType(0)).size();
+    auto width = v.attrOfType<IntegerAttr>("index_bits").getInt();
+    std::vector<std::string> terms;
+    for (size_t i = 0; i < axes.size(); ++i) {
+      std::string projection =
+          rank == 2 && axes[i] >= 0 ? (axes[i] == 0 ? "[:,None]" : "[None,:]")
+                                    : "";
+      terms.push_back("tl.cast(" + v.operand(i + 1).str() + ",tl.int" +
+                      std::to_string(width) + ")" + projection + "*" +
+                      std::to_string(strides[i]));
+    }
+    auto sum = llvm::join(terms, " + ");
+    return width == 32 ? "tl.cast(" + sum + ",tl.int64)" : sum;
+  });
+  leaf("triton_src.tile_read", [](const LocalOpView &v) {
+    auto e = getElementTypeOrSelf(v.resultType(0));
+    bool fp8 = isa<Float8E4M3FNType,Float8E5M2Type>(e);
+    auto evict = v.attrOfType<StringAttr>("eviction_policy");
+    std::string evictArg =
+        evict ? (",eviction_policy='" + evict.getValue().str() + "'") : "";
+    if (v.attrOfType<UnitAttr>("triton_src.stream_input"))
+      evictArg += ",cache_modifier='.cg'";
+    return ("tl.load(" + v.operand(0) +
+            (fp8 ? ".to(tl.pointer_type(tl.uint8))" : e.isSignlessInteger(8) ? ".to(tl.pointer_type(tl.int8))" : "") + "+" + v.operand(1) +
+            (v.numOperands() == 3 ? ",mask=" + v.operand(2) + ",other=0" : "") +
+            evictArg + ")" + (fp8 ? ".to("+dtype(e)+",bitcast=True)" : ""))
+        .str();
+  });
+  leaf("triton_src.e8m0", [](const LocalOpView &v) {
+    using F = intentdsl::kir::MX8Block;
+    return ("tl.where(" + v.operand(0) + "==" + std::to_string(F::nan) +
+            ",float('nan'),libdevice.ldexp(tl.full(" + tuple(v.resultType(0)) +
+            ",1.,tl.float32)," + v.operand(0) + "-" + std::to_string(F::bias) +
+            "))")
+        .str();
+  });
+  leaf("triton_src.tile_write", [](const LocalOpView &v) {
+    // Mirror tile_read when the physical byte represents a packed scalar.
+    auto byte = getElementTypeOrSelf(v.operandType(2)).isSignlessInteger(8);
+    return ("tl.store(" + v.operand(0) +
+            (byte ? ".to(tl.pointer_type(tl.int8))" : "") + "+" + v.operand(1) + "," +
+            v.operand(2) +
+            (v.numOperands() == 4 ? ",mask=" + v.operand(3) : "") + ")")
+        .str();
+  });
+  leaf("triton_src.tile_scalar_cas",[](const LocalOpView &v){
+    return ("tl.atomic_cas("+v.operand(0)+"+"+v.operand(1)+","+v.operand(2)+","+v.operand(3)+",sem='"+v.attrOfType<StringAttr>("ordering").getValue()+"',scope='gpu')").str();
+  });
+  leaf("triton_src.tile_atomic_value",[](const LocalOpView &v){
+    auto kind=v.attrOfType<StringAttr>("kind").getValue();
+    auto order=v.attrOfType<StringAttr>("ordering").getValue().str();
+    std::string ptr=(v.operand(0)+"+"+v.operand(1)).str(),mask=v.operand(2).str();
+
+    StringRef fn = kind == "exchange" ? "xchg" : kind;
+    return "tl.atomic_" + fn.str() + "(" + ptr + "," +
+           (v.attr("zero_update") ? "0" : v.operand(3).str()) +
+           ",mask=" + mask + ",sem='" + order + "',scope='gpu')";
+  });
+  leaf("triton_src.tile_atomic_add", [](const LocalOpView &v) {
+    return ("tl.atomic_add(" + v.operand(0) + "+" + v.operand(1) + "," +
+            v.operand(2) +
+            (v.numOperands() == 4 ? ",mask=" + v.operand(3) : "") +
+            ",sem='" + v.attrOfType<StringAttr>("order").getValue() + "')")
+        .str();
+  });
+  leaf("triton_src.tile_atomic_fetch_add", [](const LocalOpView &v) {
+    auto ord = v.attrOfType<StringAttr>("order").getValue();
+    auto sc = v.attrOfType<StringAttr>("scope").getValue();
+    std::string scope = sc == "block" ? "cta" : "gpu";
+    return ("tl.atomic_add(" + v.operand(0) + "+" + v.operand(1) + "," +
+            v.operand(2) +
+            (v.numOperands() == 4 ? ",mask=" + v.operand(3) : "") + ",sem='" +
+            ord.str() + "',scope='" + scope + "')")
+        .str();
+  });
+  leaf("triton_src.tile_atomic_xchg", [](const LocalOpView &v) {
+    auto ord = v.attrOfType<StringAttr>("order").getValue();
+    auto sc = v.attrOfType<StringAttr>("scope").getValue();
+    std::string scope = sc == "block" ? "cta" : "gpu";
+    return ("tl.atomic_xchg(" + v.operand(0) + "+" + v.operand(1) + "," +
+            v.operand(2) +
+            (v.numOperands() == 4 ? ",mask=" + v.operand(3) : "") + ",sem='" +
+            ord.str() + "',scope='" + scope + "')")
+        .str();
+  });
+  leaf("triton_src.tile_broadcast", [](const LocalOpView &v) {
+    auto axis = v.attrOfType<IntegerAttr>("axis").getInt();
+    if (v.attr("triton_src.group_issue"))
+      return "hg_broadcast(tl.cast(" + v.operand(0).str() + "," + dtype(v.operandType(0)) +
+             ")," + tuple(v.resultType(0)) + "," + std::to_string(axis) + ")";
+    auto castExpr = "tl.cast(" + v.operand(0).str() + "," +
+                    dtype(v.operandType(0)) + ")" +
+                    (axis < 0    ? ""
+                     : axis == 0 ? "[:,None]"
+                                 : "[None,:]");
+    return "tl.broadcast_to(" + castExpr + "," + tuple(v.resultType(0)) + ")";
+  });
+  leaf("triton_src.tile_dot", [](const LocalOpView &v) {
+    if (v.attr("triton_src.group_issue")) {
+      std::string op = v.numOperands() == 2 ? "hg_contract" : "hg_accumulate";
+      return op + "(" + llvm::join(v.operands(), ",") + "," +
+             std::to_string(shape(v.resultType(0))[0]) + ",False)";
+    }
+    auto rhs = v.attrOfType<BoolAttr>("transpose_rhs").getValue()
+                   ? ("tl.trans(" + v.operand(1) + ")").str()
+                   : v.operand(1).str();
+    return ("tl.dot(" + v.operand(0) + "," + rhs +
+            (v.numOperands() == 3 ? "," + v.operand(2) : "") +
+            ((v.attr("triton_src.exact_acc") || v.attr("block.exact_acc"))
+                 ? ",max_num_imprecise_acc=0" : "") +
+            ",input_precision='" + v.attrOfType<StringAttr>("input_precision").getValue() + "',out_dtype=" + dtype(v.resultType(0)) + ")")
+        .str();
+  });
+  leaf("triton_src.tile_reduce", [](const LocalOpView &v) {
+    auto expression = "tl." + v.attrOfType<StringAttr>("algebra").str() + "(" +
+                      v.operand(0).str() + "," +
+                      std::to_string(v.attrOfType<IntegerAttr>("axis").getInt()) +
+                      ")";
+    return getElementTypeOrSelf(v.resultType(0)).isInteger(1)
+               ? expression + ".to(tl.int1)"
+               : expression;
+  });
+  leaf("arith.constant", [](const LocalOpView &v) {
+    auto val = v.attr("value");
+    if (auto i = dyn_cast<IntegerAttr>(val)) {
+      if (i.getType().isInteger(1))
+        return std::string(i.getValue().isZero() ? "False" : "True");
+      // A bare integer assignment can become an i32 Triton scalar. Keep
+      // narrow operands at their IR width, including before signed extension.
+      if (i.getType().isInteger(8) || i.getType().isInteger(16))
+        return "tl.cast(" + std::to_string(i.getInt()) + "," +
+               dtype(v.resultType(0)) + ")";
+      return std::to_string(i.getInt());
+    }
+    if (auto f = dyn_cast<FloatAttr>(val)) {
+      auto num = f.getValue();
+      // Scalar branches and loop carries must agree on the IR element
+      // type even when one arm is just a literal padding value.
+      if (f.getType().isBF16() || f.getType().isF16())
+        return "tl.full(()," + std::to_string(num.bitcastToAPInt().getSExtValue()) +
+               ",tl.int16).to(" + dtype(v.resultType(0)) + ",bitcast=True)";
+      if (f.getType().isF64())
+        return "tl.full(()," + std::to_string(num.bitcastToAPInt().getSExtValue()) +
+               ",tl.int64).to(tl.float64,bitcast=True)";
+      if (num.isInfinity())
+        return std::string(num.isNegative() ? "-float('inf')" : "float('inf')");
+      if (num.isNaN())
+        return std::string("float('nan')");
+      llvm::SmallString<32> txt;
+      num.toString(txt);
+      std::string number = txt.str().str();
+      if (number.find_first_of(".eE") == std::string::npos)
+        number += ".0";
+      return number;
+    }
+    auto type = v.resultType(0);
+    auto dense = cast<DenseElementsAttr>(val);
+    auto attr = dense.getSplatValue<Attribute>();
+    std::string literal = intentdsl::kir::literal(cast<TypedAttr>(attr));
+    return "tl.full(" + tuple(type) + "," + literal + "," + dtype(type) + ")";
+  });
+  for (auto [name, token] : {std::pair{"arith.muli", "*"},
+                             {"arith.addi", "+"},
+                             {"arith.mulf", "*"},
+                             {"arith.divf", "/"},
+                             {"arith.subf", "-"},
+                             {"arith.addf", "+"},
+                             {"arith.andi", "&"}})
+    leaf(name, [token](const LocalOpView &v) {
+      if (v.attr("triton_src.round_nearest")) {
+        auto stem = v.operation().split('.').second.drop_back();
+        return ("libdevice." + stem + "_rn(" + llvm::join(v.operands(), ",") +
+                ")")
+            .str();
+      }
+      if (v.operation() == "arith.divf" &&
+          v.attrOfType<StringAttr>("triton_src.division") != "reciprocal")
+        return roundedMath(v, "div");
+      return (v.operand(0) + token + v.operand(1)).str();
+    });
+  leaf("math.sqrt", [](const LocalOpView &v) {
+    return viewHasFastMath(v, arith::FastMathFlags::afn) &&
+                    !v.attr("triton_src.round_nearest")
+                ? ("tl.sqrt(" + v.operand(0) + ")").str()
+                : roundedMath(v, "sqrt");
+  });
+  intentdsl::block::registerPythonTileControl(p, "triton_src.carry_id", [](StringRef v) {
+    return ("tl.cast(" + v + ",tl.int64)").str();
+  });
+  for (auto name :
+       {"arith.truncf", "arith.extf", "arith.extsi", "arith.sitofp",
+        "arith.fptosi", "arith.index_cast", "arith.trunci"})
+    leaf(name, [](const LocalOpView &v) {
+      return ("tl.cast(" + v.operand(0) + "," + dtype(v.resultType(0)) + ")")
+          .str();
+    });
+  intentdsl::block::registerTileArithmetic(
+      leaf, {"tl.cast", "tl.uint", "tl.int1", dtype});
+  p.operations["arith.divsi"] = PrintRule::format("$r0 = $0//$1");
+  leaf("arith.bitcast", [](const LocalOpView &v) {
+    return ("tl.cast(" + v.operand(0) + "," + dtype(v.resultType(0)) + ",bitcast=True)").str();
+  });
+  p.package = [](DictionaryAttr, const auto &files,
+                 llvm::raw_pwrite_stream &out) {
+    out << files.at("kernel.py");
+    return llvm::Error::success();
+  };
+  return p;
+}
+} // namespace
+void addRowRules(TerminalPrinter &);
+TerminalPrinter tritonPrinter() {
+  auto printer = tilePrinter();
+  addRowRules(printer);
+  printer.operations["builtin.module"] = PrintRule::local(
+      [](const LocalOpView &, PrintPoint at, PrintContext &p) {
+        if (at == PrintPoint::Enter) {
+          p.file = "kernel.py";
+          p.line("import triton");
+          p.line("import triton.language as tl");
+          p.line("from triton.language.extra.cuda import libdevice");
+        }
+        return llvm::Error::success();
+      });
+  printer.operations["triton_src.runtime_source"] = PrintRule::local(
+      [](const LocalOpView &v, PrintPoint at, PrintContext &p) -> llvm::Error {
+        if (at == PrintPoint::Enter) {
+          auto impl = v.attrOfType<FlatSymbolRefAttr>("implementation");
+          if (!impl)
+            return llvm::createStringError(
+                "missing runtime_source implementation");
+          auto helper = p.source(impl.getValue());
+          if (!helper)
+            return helper.takeError();
+          p.line(*helper);
+        }
+        return llvm::Error::success();
+      });
+  printer.package = [](DictionaryAttr attrs, const auto &files,
+                       llvm::raw_pwrite_stream &os) -> llvm::Error {
+    auto package = attrs.getAs<StringAttr>("triton_src.package");
+    if (!package)
+      return llvm::createStringError("missing verified Triton ABI");
+    auto data = llvm::json::parse(package.getValue());
+    if (!data)
+      return data.takeError();
+    auto file = files.find("kernel.py");
+    if (!data->getAsObject() || file == files.end())
+      return llvm::createStringError("incomplete kernel artifact");
+    (*data->getAsObject())["source"] = file->second;
+    os << *data;
+    return llvm::Error::success();
+  };
+  intentdsl::kir::registerElementwisePrinter(printer, intentdsl::kir::MathTarget::Triton);
+
+  printer.forbidCodeStringAttrs = true;
+  printer.allowEnumStringAttr(
+      "triton_src.tile_program", "calling_convention",
+      {"matrix", "owners", "column_partials", "value_bounds", "split_dequant"});
+  printer.allowEnumStringAttr("triton_src.tile_reduce", "algebra",
+                              {"sum", "max", "min"});
+  for (StringRef op : {"triton_src.tile_atomic_fetch_add",
+                       "triton_src.tile_atomic_xchg"}) {
+    printer.allowEnumStringAttr(op, "scope", {"workgroup", "device"});
+    printer.allowEnumStringAttr(
+        op, "order", {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
+  }
+  printer.allowEnumStringAttr(
+      "triton_src.tile_atomic_add", "order",
+      {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
+  printer.allowEnumStringAttr("triton_src.tile_scalar_cas", "ordering",
+                              {"relaxed", "acquire", "release", "acq_rel"});
+  printer.allowEnumStringAttr("triton_src.tile_atomic_value", "kind",
+                              {"add", "compare_exchange", "exchange", "and",
+                               "or", "xor", "min", "max"});
+  printer.allowEnumStringAttr("triton_src.tile_atomic_value", "ordering",
+                              {"relaxed", "acquire", "release", "acq_rel"});
+  printer.allowEnumStringAttr("triton_src.tile_read", "eviction_policy",
+                              {"evict_first", "evict_last"});
+  printer.allowEnumStringAttr("triton_src.tile_dot", "input_precision",
+                              {"ieee", "tf32"});
+  printer.allowEnumStringAttr("triton_src.scaled_mma", "format",
+                              {"e2m1", "e4m3", "e5m2"});
+  printer.allowEnumStringAttr("arith.divf", "triton_src.division",
+                              {"rn", "reciprocal"});
+  const std::initializer_list<StringRef> denormalModes = {
+      "ieee",
+      "preserve-sign",
+      "positive-zero",
+      "dynamic",
+      "ieee,ieee",
+      "ieee,preserve-sign",
+      "ieee,positive-zero",
+      "ieee,dynamic",
+      "preserve-sign,ieee",
+      "preserve-sign,preserve-sign",
+      "preserve-sign,positive-zero",
+      "preserve-sign,dynamic",
+      "positive-zero,ieee",
+      "positive-zero,preserve-sign",
+      "positive-zero,positive-zero",
+      "positive-zero,dynamic",
+      "dynamic,ieee",
+      "dynamic,preserve-sign",
+      "dynamic,positive-zero",
+      "dynamic,dynamic"};
+  for (StringRef op :
+       {"arith.addf", "arith.subf", "arith.mulf", "arith.divf", "math.exp",
+        "math.exp2"})
+    printer.allowEnumStringAttr(op, "denormal-fp-math", denormalModes);
+  return printer;
+}
+} // namespace intentdsl::triton_pipeline

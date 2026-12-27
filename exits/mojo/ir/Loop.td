@@ -1,0 +1,477 @@
+include "mlir/IR/OpBase.td"
+include "mlir/Interfaces/InferTypeOpInterface.td"
+include "mlir/Interfaces/ControlFlowInterfaces.td"
+include "mlir/Interfaces/SideEffectInterfaces.td"
+def RowMojo_Dialect : Dialect {let name="mojo_row"; let cppNamespace="::intentdsl::rowmojo";}
+def ErfcOp : Op<RowMojo_Dialect, "erfc", [Pure, SameOperandsAndResultType]> {
+  let arguments = (ins TypeOrContainer<F32, "f32 scalar or tile">:$input);
+  let results = (outs TypeOrContainer<F32, "f32 scalar or tile">:$result);
+}
+class RowInst<string mnemonic,list<Trait> traits=[]> : Op<RowMojo_Dialect,mnemonic,traits>;
+// Terminal matrix operations
+def MojoMatrixProgram : RowInst<"matrix_program",[SingleBlock]> {
+  let arguments=(ins DenseI64ArrayAttr:$tile, DenseI64ArrayAttr:$extents,
+                     FlatSymbolRefAttr:$implementation, BoolAttr:$uses_brgemm);
+  let regions=(region AnyRegion:$panel, AnyRegion:$host);
+}
+def MojoPanelFn : RowInst<"panel_fn",[SingleBlock, IsolatedFromAbove]> {
+  let arguments=(ins ArrayAttr:$param_dtypes, BoolAttr:$uses_brgemm, BoolAttr:$uses_round_bf16, BoolAttr:$uses_vnni, BoolAttr:$uses_stack, OptionalAttr<DenseI64ArrayAttr>:$tile_bounds);
+  let regions=(region AnyRegion:$body);
+}
+def MojoForRange : RowInst<"for_range",[SingleBlock]> {
+  let arguments=(ins AnyType:$lb, AnyType:$ub, AnyType:$step);
+  let regions=(region AnyRegion:$body);
+}
+def MojoWhile : RowInst<"while_state",[SingleBlock]> {
+  let arguments=(ins I1:$condition_slot);let regions=(region AnyRegion:$body);
+}
+def MojoAsInt : RowInst<"as_int"> {
+  let arguments=(ins AnyType:$input);
+  let results=(outs Index:$result);
+}
+def MojoAddress : RowInst<"address"> {
+  let arguments=(ins AnyType:$base, Variadic<AnyType>:$indices, DenseI64ArrayAttr:$strides, I32Attr:$index_bits, OptionalAttr<DenseI64ArrayAttr>:$extents, OptionalAttr<DenseI64ArrayAttr>:$tile_axes, OptionalAttr<DenseI64ArrayAttr>:$tile_sizes);
+  let results=(outs Index:$offset);
+}
+def MojoStackAlloc : RowInst<"stack_alloc"> {
+  let arguments=(ins TypeAttr:$dtype, I64Attr:$count, I64Attr:$alignment, OptionalAttr<StrAttr>:$role);
+  let results=(outs AnyTypeOf<[AnyMemRef, Index]>:$buffer);
+}
+def MojoAccRead : RowInst<"acc_read"> {
+  let arguments=(ins AnyType:$slot);
+  let results=(outs AnyType:$value);
+}
+def MojoAccWrite : RowInst<"acc_write"> {
+  let arguments=(ins AnyType:$slot, AnyType:$value);
+}
+def MojoLoadVec : RowInst<"load_vec"> {
+  let arguments=(ins AnyType:$ptr, Index:$offset, I64Attr:$width, I64Attr:$lane_stride);
+  let results=(outs AnyType:$value);
+}
+def MojoSplatLane : RowInst<"splat_lane"> {
+  let arguments=(ins AnyType:$input, I64Attr:$width, I64Attr:$lane);
+  let results=(outs AnyType:$value);
+}
+def MojoStoreVec : RowInst<"store_vec"> {
+  let arguments=(ins AnyType:$ptr, Index:$offset, AnyType:$value, I64Attr:$width, I64Attr:$lane_stride);
+}
+def MojoSimdFma : RowInst<"simd_fma", [Pure]> {
+  let arguments=(ins AnyFixedVectorOfNonZeroRank:$acc,
+                     AnyFixedVectorOfNonZeroRank:$lhs,
+                     AnyFixedVectorOfNonZeroRank:$rhs,
+                     BoolAttr:$is_int,
+                     DenseI64ArrayAttr:$lhs_strides,
+                     DenseI64ArrayAttr:$rhs_strides);
+  let results=(outs AnyFixedVectorOfNonZeroRank:$result);
+}
+def MojoVnniDot4 : RowInst<"vnni_dot4", [Pure]> {
+  let arguments=(ins AnyFixedVectorOfNonZeroRank:$acc,
+                     AnyFixedVectorOfNonZeroRank:$lhs,
+                     AnyFixedVectorOfNonZeroRank:$rhs,
+                     DenseI64ArrayAttr:$lhs_strides,
+                     StrAttr:$rhs_packing,
+                     I64Attr:$rhs_panel_width,
+                     I64Attr:$k_extent);
+  let results=(outs AnyFixedVectorOfNonZeroRank:$result);
+}
+def MojoBf16Dot : RowInst<"bf16_dot", [Pure]> {
+  let arguments=(ins AnyFixedVectorOfNonZeroRank:$acc,
+                     AnyFixedVectorOfNonZeroRank:$lhs,
+                     AnyFixedVectorOfNonZeroRank:$rhs);
+  let results=(outs AnyFixedVectorOfNonZeroRank:$result);
+}
+def MojoPtrOffset : RowInst<"ptr_offset"> {
+  let arguments=(ins AnyType:$ptr, Index:$offset);
+  let results=(outs Index:$shifted);
+}
+def MojoBrgemmCall : RowInst<"brgemm_call", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments=(ins AnyType:$handle, AnyType:$a_ptr, AnyType:$b_ptr, AnyType:$c_ptr, AnyType:$scratch, BoolAttr:$allow_subnormal_ftz);
+  let results=(outs I32:$status);
+}
+def MojoFoldGemm : RowInst<"fold_gemm", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments=(ins Index:$plan, Index:$scratch, AnyType:$lhs, AnyType:$rhs, AnyType:$output,
+      Optional<Index>:$active_rows, I64Attr:$rows, I64Attr:$cols,
+      I64Attr:$depth, I64Attr:$lda, I64Attr:$ldb, I64Attr:$add_c);
+  let results=(outs I32:$status);
+}
+def MojoCheckStatus : RowInst<"check_status"> {
+  let arguments=(ins I32:$status);
+}
+def MojoPanelReturn : RowInst<"panel_return"> {
+  let arguments=(ins I32Attr:$code);
+}
+def MojoEpilogueRoundBf16 : RowInst<"epilogue_round_bf16", [Pure]> {
+  let arguments=(ins AnyType:$input, I64Attr:$width);
+  let results=(outs AnyType:$result);
+}
+def MojoIf : RowInst<"if"> {
+  let arguments=(ins I1:$cond, BoolAttr:$has_else);
+  let regions=(region AnyRegion:$then_region, AnyRegion:$else_region);
+}
+def MojoVarDecl : RowInst<"var_decl"> {
+  let results=(outs AnyType:$slot);
+}
+def MojoVarAssign : RowInst<"var_assign"> {
+  let arguments=(ins AnyType:$slot, AnyType:$value);
+}
+def MojoPass : RowInst<"pass"> {}
+def MojoEnd : RowInst<"end",[Pure, ReturnLike, Terminator]> {}
+
+// Host C region ops (typed SSA operands, TypeAttrs, and closed symbolic enums)
+def MojoHostFn : RowInst<"host_fn",[SingleBlock]> {
+  let arguments=(ins DenseI64ArrayAttr:$extents, DenseI64ArrayAttr:$tile,
+                     BoolAttr:$uses_brgemm, BoolAttr:$uses_bf16_math,
+                     BoolAttr:$uses_f16_math, BoolAttr:$uses_mx8_math,
+                     BoolAttr:$uses_u16_pack_transpose,
+                     OptionalAttr<ArrayAttr>:$quant_formats,
+                     I64Attr:$panel_arity);
+  let regions=(region AnyRegion:$body);
+}
+def MojoHostAlloc : RowInst<"host_alloc"> {
+  let arguments=(ins Index:$count, Variadic<Index>:$cleanup_ptrs,
+                     TypeAttr:$elem_type, I64Attr:$ws_slot, StrAttr:$placement,
+                     I64Attr:$elem_bytes,
+                     OptionalAttr<DenseI64ArrayAttr>:$cleanup_slots);
+  let results=(outs Index:$buf);
+}
+def MojoHostStackBufferOp : RowInst<"host_stack_buffer"> {
+  let arguments = (ins Index:$count, TypeAttr:$elem_type, I64Attr:$alignment);
+  let results = (outs Index:$buf);
+}
+
+def MojoHostWorkspaceBufferOp : RowInst<"host_workspace_buffer"> {
+  let arguments = (ins Index:$count, Variadic<Index>:$cleanup,
+                       TypeAttr:$elem_type, I64Attr:$ws_slot,
+                       DenseI64ArrayAttr:$cleanup_slots);
+  let results = (outs Index:$buf);
+}
+
+def MojoHostIf : RowInst<"host_if",[SingleBlock]> {
+  let arguments=(ins I1:$cond);
+  let regions=(region AnyRegion:$body);
+}
+def MojoHostOmpParallel : RowInst<"host_omp_parallel",[SingleBlock]> {
+  let arguments=(ins Index:$num_threads, I1:$if_cond, BoolAttr:$reduce_rc);
+  let regions=(region AnyRegion:$body);
+}
+def MojoHostOmpThreadInfo : RowInst<"host_omp_thread_info"> {
+  let results=(outs Index:$tid, Index:$nth);
+}
+def MojoHostOmpFor : RowInst<"host_omp_for",[SingleBlock]> {
+  let arguments=(ins Index:$lb, Index:$ub, Index:$step,
+                     BoolAttr:$nowait, BoolAttr:$simd,
+                     StrAttr:$schedule, OptionalAttr<I64Attr>:$chunk_size);
+  let regions=(region AnyRegion:$body);
+}
+def MojoHostFor : RowInst<"host_for",[SingleBlock]> {
+  let arguments=(ins Index:$lb, Index:$ub, Index:$step);
+  let regions=(region AnyRegion:$body);
+}
+def MojoHostThrOk : RowInst<"host_thr_ok"> {
+  let results=(outs I1:$ok);
+}
+def MojoHostPtrValid : RowInst<"host_ptr_valid"> {
+  let arguments=(ins AnyType:$ptr);
+  let results=(outs I1:$valid);
+}
+def MojoHostGuardContinue : RowInst<"host_guard_continue"> {
+  let arguments=(ins I1:$cond);
+}
+def MojoHostLoadScalar : RowInst<"host_load_scalar"> {
+  let arguments=(ins AnyType:$base_ptr, Index:$index, TypeAttr:$elem_type);
+  let results=(outs AnyType:$val);
+}
+def MojoHostPtrOffset : RowInst<"host_ptr_offset"> {
+  let arguments=(ins AnyType:$base_ptr, Index:$offset, TypeAttr:$elem_type, BoolAttr:$is_const);
+  let results=(outs Index:$ptr);
+}
+
+def MojoHostStoreElementOp : RowInst<"host_elem_store"> {
+  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$value, TypeAttr:$dst_type);
+}
+def MojoHostDecodeMx8ElementOp : RowInst<"host_elem_decode_mx8"> {
+  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$value, AnyType:$scale);
+}
+def MojoHostPackDot4QuadOp : RowInst<"host_elem_dot4_quad"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$correction, AnyType:$index, DenseI64ArrayAttr:$strides);
+}
+
+def MojoHostBrgemmPlanDecl : RowInst<"host_brgemm_plan_decl"> {
+}
+def MojoHostBrgemmMarkRows : RowInst<"host_brgemm_mark_rows"> {
+  let arguments=(ins Index:$len);
+}
+def MojoHostBrgemmLookup : RowInst<"host_brgemm_lookup"> {
+  let arguments=(ins Index:$rt, Index:$ci, Index:$n_val, Index:$k_val,
+                     Variadic<Index>:$cleanup_ptrs,
+                     I64Attr:$a_dt, I64Attr:$b_dt, I64Attr:$c_dt,
+                     I64Attr:$lda, I64Attr:$ldb, I64Attr:$result_pitch,
+                     DenseI64ArrayAttr:$cleanup_slots);
+}
+def MojoHostThreadScratchAlloc : RowInst<"host_thread_scratch_alloc"> {
+  let arguments=(ins I64Attr:$stack_bytes, I64Attr:$alignment);
+  let results=(outs Index:$scratch);
+}
+def MojoHostThreadScratchFree : RowInst<"host_thread_scratch_free"> {
+  let arguments=(ins Index:$scratch, I64Attr:$stack_bytes);
+}
+def MojoHostBrgemmCtxDecl : RowInst<"host_brgemm_ctx_decl"> {}
+def MojoHostBrgemmCtxSwitch : RowInst<"host_brgemm_ctx_switch"> {
+  let arguments=(ins Index:$r_val, Index:$c_val,
+                     OptionalAttr<BoolAttr>:$enter_once);
+  let results=(outs Index:$bh);
+}
+def MojoHostBrgemmCtxRelease : RowInst<"host_brgemm_ctx_release"> {}
+def MojoHostCallPanel : RowInst<"host_call_panel"> {
+  let arguments=(ins Variadic<AnyType>:$args, I64Attr:$arity,
+                     BoolAttr:$uses_brgemm);
+}
+def MojoHostFree : RowInst<"host_free"> {
+  let arguments=(ins Index:$buf, I64Attr:$ws_slot);
+}
+
+// Terminal ordered operations
+def MojoOrderedProgram : RowInst<"ordered_program",[SingleBlock]> {
+  let regions=(region AnyRegion:$kernel, AnyRegion:$host);
+}
+def MojoOwnerFn : RowInst<"owner_fn",[SingleBlock]> {
+  let arguments=(ins I64Attr:$user_arity, BoolAttr:$uses_stack, OptionalAttr<I64Attr>:$owners,
+                     OptionalAttr<I64Attr>:$workspace_elements);
+  let regions=(region AnyRegion:$body);
+}
+def MojoWorkspacePtr : RowInst<"workspace_ptr"> {
+  let arguments=(ins I64Attr:$count);
+  let results=(outs Index:$buffer);
+  let hasVerifier = 1;
+}
+def MojoOwnerCoord : RowInst<"owner_coord"> {
+  let arguments=(ins AnyType:$owner, I64Attr:$pitch, I64Attr:$extent);
+  let results=(outs Index:$coord);
+}
+def MojoScalarDecl : RowInst<"scalar_decl"> {
+  let arguments=(ins Variadic<AnyType>:$init);
+  let results=(outs AnyType:$slot);
+}
+def MojoRecordTransform : RowInst<"record_transform"> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$source, Index:$source_offset,
+                       Arg<AnyMemRef, "", [MemWrite]>:$destination, Index:$destination_offset,
+                       TypeAttr:$format, I64Attr:$source_step, I64Attr:$destination_step,
+                       BoolAttr:$prefer_negative);
+}
+def MojoRecordProduct : RowInst<"record_product"> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$weights, Index:$weight_offset,
+                       Arg<AnyMemRef, "", [MemRead]>:$activations, Index:$activation_offset,
+                       TypeAttr:$lhs_format, TypeAttr:$rhs_format,
+                       I64Attr:$weight_step, I64Attr:$activation_step);
+  let results = (outs F32:$value);
+}
+def MojoRecordQuad : RowInst<"record_quad"> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$weights,
+                       Index:$offset0, Index:$offset1, Index:$offset2, Index:$offset3,
+                       Arg<AnyMemRef, "", [MemRead]>:$activations, Index:$activation_offset,
+                       TypeAttr:$lhs_format, TypeAttr:$rhs_format,
+                       I64Attr:$weight_step, I64Attr:$activation_step);
+  let results = (outs FixedVectorOfLengthAndType<[4], [F32]>:$value);
+}
+def MojoLoadScalar : RowInst<"load_scalar"> {
+  let arguments=(ins AnyType:$ptr, Index:$offset);
+  let results=(outs AnyType:$value);
+}
+def MojoStoreScalar : RowInst<"store_scalar"> {
+  let arguments=(ins AnyType:$ptr, Index:$offset, AnyType:$value);
+}
+def MojoLoadSlice : RowInst<"load_slice"> {
+  let arguments=(ins AnyType:$ptr, Index:$offset, I64Attr:$width, OptionalAttr<I64Attr>:$slice_axis);
+  let results=(outs AnyType:$value);
+}
+def MojoMaskedSlice : RowInst<"masked_slice"> {
+  let arguments=(ins AnyType:$ptr, Index:$offset, AnyShaped:$mask, AnyShaped:$pad, I64Attr:$width, I64Attr:$bytes);
+  let results=(outs AnyShaped:$value);
+}
+def MojoGatherSlice : RowInst<"gather_slice"> {
+  let arguments=(ins AnyType:$ptr, AnyType:$offsets);
+  let results=(outs AnyType:$value);
+}
+class MojoMaskedGatherInst<string mnemonic> : RowInst<mnemonic> {
+  let arguments=(ins AnyType:$ptr, Index:$base, AnyShaped:$offsets,
+                    AnyShaped:$mask, AnyShaped:$pad);
+  let results=(outs AnyShaped:$value);
+}
+def MojoMaskedGather : MojoMaskedGatherInst<"masked_gather_native">;
+def MojoMaskedGatherDWord : RowInst<"masked_gather_dword"> {
+  let arguments = (ins Arg<MemRefOf<[F32]>, "source", [MemRead]>:$ptr, Index:$base,
+                       FixedVectorOfLengthAndType<[16], [I32]>:$offsets,
+                       FixedVectorOfLengthAndType<[16], [I1]>:$mask,
+                       FixedVectorOfLengthAndType<[16], [F32]>:$pad);
+  let results = (outs FixedVectorOfLengthAndType<[16], [F32]>:$value);
+}
+def MojoMaskedGatherLanes : MojoMaskedGatherInst<"masked_gather_lanes">;
+def MojoStoreSlice : RowInst<"store_slice"> {
+  let arguments=(ins AnyType:$ptr, Index:$offset, AnyType:$value, OptionalAttr<I64Attr>:$slice_axis);
+}
+def MojoStreamHead : RowInst<"stream_head", [Pure]> {
+  let arguments = (ins MemRefOf<[F32]>:$ptr, Index:$offset);
+  let results = (outs Index:$lanes);
+}
+def MojoStreamStore : RowInst<"stream_store"> {
+  let arguments = (ins Arg<MemRefOf<[F32]>, "destination", [MemWrite]>:$ptr,
+                       Index:$offset, FixedVectorOfLengthAndType<[16], [F32]>:$value);
+}
+def MojoStreamFence : RowInst<"stream_fence">;
+def MojoMaskedStore : RowInst<"masked_store"> {
+  let arguments=(ins AnyType:$ptr, Index:$offset, AnyType:$value, AnyShaped:$mask, I64Attr:$width);
+}
+def MojoAccInsertLane : RowInst<"acc_insert_lane"> {
+  let arguments=(ins AnyType:$slot, AnyType:$lane, AnyType:$scalar);
+}
+def MojoExtractLaneDyn : RowInst<"extract_lane_dyn"> {
+  let arguments=(ins AnyType:$vec, AnyType:$lane);
+  let results=(outs AnyType:$scalar);
+}
+def MojoSplatScalar : RowInst<"splat_scalar"> {
+  let arguments=(ins AnyType:$scalar, I64Attr:$width);
+  let results=(outs AnyType:$value);
+}
+def MojoLaneSum : RowInst<"lane_sum"> {
+  let arguments=(ins AnyType:$input);
+  let results=(outs AnyTypeOf<[F32, I32]>:$result);
+}
+def MojoLaneMax : RowInst<"lane_max"> {
+  let arguments=(ins AnyType:$input, I64Attr:$width);
+  let results=(outs F32:$result);
+}
+def MojoHorizontalReduce : RowInst<"horizontal_reduce", [Pure]> {
+  let arguments=(ins AnyShaped:$input, StrAttr:$kind);
+  let results=(outs AnyType:$result);
+}
+def MojoSimdShuffle : RowInst<"simd_shuffle_native", [Pure]> {
+  let arguments=(ins AnyShaped:$lhs, AnyShaped:$rhs, DenseI64ArrayAttr:$mask);
+  let results=(outs AnyShaped:$result);
+}
+def MojoCollectLanes : RowInst<"collect_lanes", [Pure]> {
+  let arguments=(ins AnyShaped:$lhs, AnyShaped:$rhs, DenseI64ArrayAttr:$mask);
+  let results=(outs AnyShaped:$result);
+}
+def MojoLaneAll : RowInst<"lane_all", [Pure]> {
+  let arguments=(ins AnyType:$input);
+  let results=(outs I1:$result);
+}
+def MojoLaneAny : RowInst<"lane_any", [Pure]> {
+  let arguments=(ins AnyType:$input);
+  let results=(outs I1:$result);
+}
+def MojoReduceSum16x16 : RowInst<"reduce_sum_16x16", [Pure]> {
+  let arguments=(ins Variadic<AnyType>:$inputs);
+  let results=(outs AnyType:$result);
+}
+def MojoSimdBitcast : RowInst<"simd_bitcast", [Pure]> {
+  let arguments=(ins AnyType:$input, OptionalAttr<I64Attr>:$width);
+  let results=(outs AnyType:$result);
+}
+def MojoSimdCmpI : RowInst<"simd_cmpi"> {
+  let arguments=(ins AnyType:$lhs, AnyType:$rhs, StrAttr:$pred);
+  let results=(outs AnyType:$result);
+}
+def MojoPackSimd : RowInst<"pack_simd"> {
+  let arguments=(ins Variadic<AnyType>:$scalars);
+  let results=(outs AnyType:$packed);
+}
+def MojoExpU10 : RowInst<"exp_u10", [Pure]> {
+  let arguments=(ins AnyType:$input);
+  let results=(outs AnyType:$result);
+}
+def MojoExp2U10 : RowInst<"exp2_u10", [Pure]> {
+  let arguments=(ins AnyType:$input);
+  let results=(outs AnyType:$result);
+}
+def MojoExtractLane : RowInst<"extract_lane"> {
+  let arguments=(ins AnyType:$packed, I64Attr:$lane);
+  let results=(outs AnyType:$scalar);
+}
+def MojoCHostFn : RowInst<"c_host_fn",[SingleBlock]> {
+  let arguments=(ins ArrayAttr:$arg_types,
+                     OptionalAttr<ArrayAttr>:$atomic_kinds,
+                     OptionalAttr<ArrayAttr>:$atomic_orderings);
+  let regions=(region AnyRegion:$body);
+}
+def MojoCOmpFor : RowInst<"c_omp_for",[SingleBlock]> {
+  let arguments=(ins I64Attr:$count, I64Attr:$grain, OptionalAttr<I64Attr>:$dynamic_chunks,
+                     OptionalAttr<I64Attr>:$local_queues);
+  let regions=(region AnyRegion:$body);
+  let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    // One cache line per counter, at most one 4 KiB host stack page.
+    static constexpr int64_t maxLocalQueues = 4096 / 64;
+  }];
+}
+def MojoPackValueTable : RowInst<"pack_value_table",[DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments=(ins I64Attr:$slot, I64Attr:$rows, I64Attr:$columns,
+                     I64Attr:$plane_rows, I64Attr:$allocation_rows,
+                     OptionalAttr<I64Attr>:$packed_plane_rows,
+                     OptionalAttr<UnitAttr>:$check_finite);
+}
+def MojoCheckValueTable : RowInst<"check_value_table",[DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments=(ins I64Attr:$slot, I64Attr:$rows, I64Attr:$columns,
+                     I64Attr:$plane_rows, TypeAttr:$value_type);
+}
+def MojoTransposeWeights : RowInst<"transpose_weights",[DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments=(ins Index:$src,Index:$dst,Index:$rows,I64Attr:$columns,I64Attr:$pitch);
+}
+def MojoValuePrefix : RowInst<"value_prefix",[DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments=(ins Index:$weights,Index:$values,Index:$out,Index:$count,Index:$restore,Index:$scratch,
+    I64Attr:$rows,I64Attr:$columns,I64Attr:$lda,I64Attr:$ldc);
+  let results=(outs I32:$status);
+}
+def MojoOwnerBrgemmPlan : RowInst<"owner_brgemm_plan"> {
+  let arguments=(ins I64Attr:$rows, I64Attr:$cols, I64Attr:$depth, I64Attr:$dtype,
+                     OptionalAttr<UnitAttr>:$accumulate);
+}
+def MojoCOwnerCall : RowInst<"c_owner_call"> {
+  let arguments=(ins I64Attr:$arity, OptionalAttr<I64Attr>:$private_slot,
+                     BoolAttr:$cyclic, I64Attr:$count, I64Attr:$grain,
+                     OptionalAttr<UnitAttr>:$direct);
+}
+
+// Terminal row operations
+def MojoRuntimeSource : RowInst<"runtime_source"> {
+  let arguments=(ins FlatSymbolRefAttr:$implementation);
+}
+def MojoAddFloat : RowInst<"add_float"> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$base,
+                       Index:$offset, F32:$increment);
+}
+def MojoScalarAtomic : RowInst<"scalar_atomic"> {
+  let arguments=(ins AnyType:$ptr,Index:$offset,Variadic<I32>:$data,StrAttr:$kind,StrAttr:$ordering);
+  let results=(outs I32:$old_value);
+}
+def MojoAtomicFetchAddI32 : RowInst<"atomic_fetch_add_i32"> {
+  let arguments=(ins AnyType:$ptr, Index:$offset, I32:$delta);
+  let results=(outs I32:$old_value);
+}
+def MojoMemcpyElems : RowInst<"memcpy_elems"> {
+  let arguments=(ins AnyType:$dst, Index:$dst_off, AnyType:$src, Index:$src_off, Index:$count);
+}
+def MojoSimdIotaAdd : RowInst<"simd_iota_add"> {
+  let arguments=(ins AnyType:$base_idx, I64Attr:$width);
+  let results=(outs AnyType:$result);
+}
+def MojoSimdSelect : RowInst<"simd_select"> {
+  let arguments=(ins AnyType:$cond, AnyType:$on_true, AnyType:$on_false);
+  let results=(outs AnyType:$result);
+}
+def MojoSimdCmpGt : RowInst<"simd_cmp_gt"> {
+  let arguments=(ins AnyType:$lhs, AnyType:$rhs);
+  let results=(outs AnyType:$result);
+}
+def MojoScalarCast : RowInst<"scalar_cast"> {
+  let arguments=(ins AnyType:$input);
+  let results=(outs AnyType:$result);
+}
+def MojoScalarConst : RowInst<"scalar_const"> {
+  let arguments=(ins AnyAttr:$value);
+  let results=(outs AnyType:$result);
+}
+def MojoUniform : RowInst<"uniform", [Pure]> {
+  let arguments=(ins UI64:$seed, AnyType:$counter, I64Attr:$width);
+  let results=(outs AnyType:$samples);
+}

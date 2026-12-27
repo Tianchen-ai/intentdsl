@@ -1,0 +1,121 @@
+#include "intentdsl/Compiler/Pipeline.h"
+#include "NaturalExp.h"
+#include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Pass/Pass.h"
+#include "Dialect.h.inc"
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+
+using namespace intentdsl::compiler;
+using namespace mlir;
+
+namespace intentdsl::mojo_pipeline {
+void selectStreamingStores(func::FuncOp fn, const TargetProfile &profile);
+bool hasMojoOrderedProgram(ModuleOp);
+llvm::Expected<std::string> panelPackageABI(intentdsl::rowmojo::MojoMatrixProgram);
+llvm::Error describeMojoOrderedPackage(func::FuncOp, Operation &,
+                                       llvm::raw_pwrite_stream &);
+LogicalResult verifyMojoMatrix(intentdsl::rowmojo::MojoMatrixProgram,
+                               const TargetProfile &, bool callable);
+LogicalResult verifyMojoOrdered(ModuleOp, const TargetProfile &, bool callable);
+
+namespace {
+struct Publish : PassWrapper<Publish, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Publish)
+  const TargetProfile &profile;
+  explicit Publish(const TargetProfile &p) : profile(p) {}
+  void runOnOperation() final {
+    auto module = getOperation();
+    auto fn = *module.getOps<func::FuncOp>().begin();
+    selectStreamingStores(fn, profile);
+    // Analyze the completed regions. Dialect conversion may still be
+    // moving blocks and replacing their arguments at the realized boundary.
+    intentdsl::cpu::narrowMaterializedAddresses(module);
+    // The Mojo driver contracts across statements by default. Bind a global
+    // switch and materialize the licensed SSA pairs in an expression/mixed kernel.
+    auto contract = fn->getAttrOfType<StringAttr>("kir.fp_contract");
+    bool fast = contract && contract.getValue() == "on" &&
+                !fn->hasAttr("kir.strict_numerics");
+    fn.walk([&](Operation *op) {
+      if (isa<intentdsl::rowmojo::MojoRuntimeSource>(op))
+        fast = false;
+      if (auto mul = dyn_cast<arith::MulFOp>(op))
+        fast &= intentdsl::compiler::hasFastMath(mul, arith::FastMathFlags::contract);
+    });
+    fn->setAttr("mojo_row.fp_contract", StringAttr::get(&getContext(), fast ? "fast" : "off"));
+    if (!fast)
+      fn.walk([&](arith::AddFOp add) {
+        if (!intentdsl::compiler::hasFastMath(add, arith::FastMathFlags::contract))
+          return;
+        for (unsigned i = 0; i < 2; ++i) {
+          auto mul = add->getOperand(i).getDefiningOp<arith::MulFOp>();
+          if (!mul || !intentdsl::compiler::hasFastMath(mul, arith::FastMathFlags::contract))
+            continue;
+          OpBuilder b(add);
+          auto fused = b.create<math::FmaOp>(add.getLoc(), mul.getLhs(), mul.getRhs(), add->getOperand(1-i));
+          add.replaceAllUsesWith(fused.getResult());
+          add.erase();
+          if (mul->use_empty())
+            mul.erase();
+          break;
+        }
+      });
+    // Lowering an in-bounds transfer discards its padding operand. Keep
+    // all live constants, including fallback values on a masked tail.
+    fn.walk([](arith::ConstantOp op) {
+      if (op->use_empty())
+        op.erase();
+    });
+    fn->setAttr("mojo_row.entry",
+                StringAttr::get(&getContext(), "intent_entry"));
+    llvm::SmallVector<char> metadata;
+    llvm::raw_svector_ostream os(metadata);
+    llvm::Error err = llvm::Error::success();
+    auto panels = fn.getOps<intentdsl::rowmojo::MojoMatrixProgram>();
+    if (!panels.empty()) {
+      auto abi = panelPackageABI(*panels.begin());
+      if (abi)
+        os << *abi;
+      else
+        err = abi.takeError();
+    } else if (hasMojoOrderedProgram(module))
+      err = describeMojoOrderedPackage(fn, fn.front().front(), os);
+    else
+      err = llvm::createStringError("missing realized Mojo terminal program");
+    if (err) {
+      fn.emitError() << llvm::toString(std::move(err));
+      signalPassFailure();
+      return;
+    }
+    module->setAttr("mojo_row.package",
+                    StringAttr::get(&getContext(),
+                                    StringRef(metadata.data(),
+                                              metadata.size())));
+  }
+};
+} // namespace
+
+void publishABI(OpPassManager &pm, const TargetProfile &p) {
+  pm.addPass(std::make_unique<Publish>(p));
+}
+
+LogicalResult verifyLoops(ModuleOp m, const TargetProfile &p, bool callable) {
+  for (auto fn : m.getOps<func::FuncOp>()) {
+    if (fn.empty() || fn.front().empty())
+      continue;
+    auto &program = fn.front().front();
+    if (program.getNumRegions() == 2 && !program.getRegion(0).empty() &&
+        failed(verifyNaturalExp(program.getRegion(0))))
+      return failure();
+  }
+  auto fn = *m.getOps<func::FuncOp>().begin();
+  auto matrices = fn.getOps<intentdsl::rowmojo::MojoMatrixProgram>();
+  if (!matrices.empty())
+    return verifyMojoMatrix(*matrices.begin(), p, callable);
+  if (hasMojoOrderedProgram(m))
+    return verifyMojoOrdered(m, p, callable);
+  return m.emitError("expected terminal Mojo matrix or ordered program");
+}
+} // namespace intentdsl::mojo_pipeline

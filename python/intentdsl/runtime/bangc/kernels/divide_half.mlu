@@ -1,0 +1,73 @@
+// Observable result: RN16(RN32(a/d)). The temporary quotient must never
+// be published as binary32. Exceptional rows use the full RN32 path and
+// signed-zero-preserving conversion. The fast interval excludes zero.
+//
+// Form a center c with 12 significant bits. Every binary16 rounding
+// boundary, including 2^-25 and 65520, is such a center. On MTP-372
+// bias the magnitude of the product p upwards before clearing 12 bits.
+// For q = |a|/d and u = 2^-24, |p|/q lies between
+// (1+2^-13)(1-u)^3 and (1+2^-13)(1+u)^3. In binary32 spacings of |p|
+// this gives 1022 < |p|-q < 2051. Truncation removes at most 4095
+// spacings, so -3073 < |c|-q < 2051. At a power of two the previous
+// boundary may be only 2048 spacings below c, but then the significand
+// of |p| is less than 1+2^-11 and the upper bound tightens to 1026.
+// Consequently only a boundary at c itself can matter.
+//
+// Split d into 12-bit high and low
+// parts. Both products are exact. Subtraction of a from c*d_hi is exact
+// by Sterbenz. In units P = 2^(ilogb(|c|) + ilogb(d)), c*d-a is a
+// multiple of 2^-34 with magnitude < 2^-10. The sum is exact even if
+// multiply and add round separately. All nonzero intermediates are normal.
+//
+// At a boundary, RN32 gives c when the exact correction has magnitude
+// <= half the adjacent f32 spacing (c has even significand). In residual
+// units 2^-34 P the threshold is D/8192, or D/16384 toward the narrower
+// binade at a power of two, for integer significand D of d. Bias the
+// reciprocal by four binary32 steps so that a residual on the nearest
+// integer side of this threshold stays on its side after multiplication.
+// With bit 12 clear the bias is downward and the distance to the next
+// integer strictly above either threshold is >= 1/4. With that bit set
+// the bias is upward and the distance to the previous integer is >= 1/4.
+// At exact equality the bias is downward. The bias dominates reciprocal
+// and product rounding. Total relative error < 12*2^-24 moves a threshold
+// by < 0.002 residual units. This argument does not apply to bfloat16.
+__mlu_func__ void divide_half_rn(half *out, const float *a, float d,
+                                  float *sc, int lanes, bool bounded = false) {
+  float *dst = sc + 5 * lanes;
+  union { float f; unsigned u; } den, adjust;
+  den.f = d;
+  if (lanes >= 256 && lanes % 128 == 0 && dst != a &&
+      den.u >= 0x33800000u && den.u < 0x4b800000u) {
+    float y = __cn_scalar_div_f32_rn(1.0f, d);
+    adjust.f = y;
+    adjust.u = (den.u & 4096u) ? adjust.u + 4u : adjust.u - 4u;
+    float high = divisor_high_12(den.u);
+    float low = d - high;
+    float *center = sc, *delta = sc + lanes, *mask = sc + 2 * lanes;
+    if (!bounded)
+      asm volatile("fuse.nram.u32 [%[m]], %[n], [%[a]], "
+                 ".and(0x7fffffff), .sub(0x25800000), .lt(0x34000000), .mul(0x3f800000);"
+                 :: [m]"r"(mask), [n]"r"(lanes), [a]"r"(a));
+#if __BANG_ARCH__ == 372
+    // The intermediate is used only to choose a rounding cell. Preserve
+    // the unbiased reciprocal for the residual certificate below.
+    float biased = y * 0x1.0008p0f;
+    asm volatile("fuse.nram.f32 [%[c]], %[n], [%[a]], .mul(%[y]), .and(0xfffff000);"
+                 :: [c]"r"(center), [n]"r"(lanes), [a]"r"(a),
+                    [y]"r"(biased) : "memory");
+#else
+    __bang_mul_scalar(dst, (float *)a, y, lanes);
+    asm volatile("fuse.nram.u32 [%[c]], %[n], [%[s]], .add(2048), .and(0xfffff000);"
+                 :: [c]"r"(center), [s]"r"(dst), [n]"r"(lanes));
+#endif
+    __bang_fusion(FUSION_FMS, delta, center, high, (float *)a, lanes, lanes);
+    __bang_fusion(FUSION_FMA, delta, center, low, delta, lanes, lanes);
+    __bang_fusion(FUSION_FMA, dst, delta, -adjust.f, center, lanes, lanes);
+    if (bounded || __bang_count(mask, lanes) == (unsigned)lanes) {
+      __bang_float2half_rn(out, dst, lanes);
+      return;
+    }
+  }
+  certified_div_rn(dst, a, d, sc, lanes, lanes);
+  narrow_half_rn(out, dst, lanes);
+}

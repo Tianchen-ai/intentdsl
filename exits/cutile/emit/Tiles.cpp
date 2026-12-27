@@ -1,0 +1,756 @@
+#include "intentdsl/levels/execution/block/ir/TileExpressions.h"
+#include "intentdsl/levels/execution/block/ir/TileControl.h"
+#include "intentdsl/Target/Translation.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
+#include "intentdsl/levels/algorithm/kir/ir/Domain.h"
+#include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
+#include "intentdsl/levels/algorithm/kir/ir/Literal.h"
+#include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
+#include "intentdsl/levels/algorithm/kir/ir/StorageLayout.h"
+#include "intentdsl/levels/execution/block/ir/Grid.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/MathExtras.h"
+
+namespace intentdsl::cutile_pipeline {
+using namespace mlir;
+using namespace intentdsl::compiler;
+namespace {
+std::string dtype(Type type) {
+  type = getElementTypeOrSelf(type);
+  if (type.isF64())
+    return "ct.float64";
+  if (type.isF32())
+    return "ct.float32";
+  if (type.isF16())
+    return "ct.float16";
+  if (type.isBF16())
+    return "ct.bfloat16";
+  if (isa<Float8E5M2Type>(type)) return "ct.float8_e5m2";
+  if (isa<Float8E4M3FNType>(type))
+    return "ct.float8_e4m3fn";
+  if (type.isIndex() || type.isInteger(64))
+    return "ct.int64";
+  if (type.isInteger(1))
+    return "ct.bool_";
+  return "ct.int" + std::to_string(type.getIntOrFloatBitWidth());
+}
+std::string dims(Type type) {
+  SmallVector<std::string> size;
+  if (auto t = dyn_cast<RankedTensorType>(type))
+    for (auto n : t.getShape())
+      size.push_back(std::to_string(n));
+  return "(" + llvm::join(size, ",") + (size.size() == 1 ? "," : "") + ")";
+}
+std::string axis(Type type) {
+  return std::to_string(cast<RankedTensorType>(type).getDimSize(0));
+}
+std::string expand(std::string x, int ax) {
+  return "ct.expand_dims(" + x + "," + std::to_string(ax) + ")";
+}
+bool viewHasFastMath(const LocalOpView &v, arith::FastMathFlags req) {
+  auto attr = v.attrOfType<arith::FastMathFlagsAttr>("fastmath");
+  return attr && bitEnumContainsAll(attr.getValue(), req);
+}
+} // namespace
+
+void rowRules(TerminalPrinter &);
+TerminalPrinter cutilePrinter() {
+  TerminalPrinter p;
+  intentdsl::block::TileExpressions localExpr{p};
+
+  // Declarative templates
+  for (auto n : {"func.return", "ct_src.tile_program", "ct_src.end"})
+    p.operations[n] = PrintRule::format("");
+  p.operations["ct_src.library_gemm"] = PrintRule::format("pass");
+  p.operations["ct_src.from_le_half"] = PrintRule::format(
+      "$r0 = ct.astype(ct.bitcast(ct.astype($0|($1<<8),ct.uint16),ct.float16),ct.float32)");
+  p.operations["ct_src.transpose"] =
+      PrintRule::format("$r0 = ct.transpose($0)");
+  p.operations["ct_src.extract_half"] = PrintRule::format(
+      "$r0 = ct.extract($0,(0,{side},0),shape=({groups},1,{span}))");
+  p.operations["ct_src.cat_pair"] =
+      PrintRule::format("$r0 = ct.cat(($0,$1),1)");
+  localExpr("ct_src.tile_cat", [](const LocalOpView &v) {
+    auto axis = cast<RankedTensorType>(v.resultType(0)).getRank() - 1;
+    return "ct.cat((" + llvm::join(v.operands(), ",") + ")," + std::to_string(axis) + ")";
+  });
+  localExpr("ct_src.tile_half", [](const LocalOpView &v) {
+    auto side = std::to_string(v.attrOfType<IntegerAttr>("side").getInt());
+    auto index = cast<RankedTensorType>(v.resultType(0)).getRank() == 2
+                     ? "(0," + side + ")" : "(" + side + ",)";
+    return "ct.extract(" + v.operand(0).str() + "," + index + ",shape=" + dims(v.resultType(0)) + ")";
+  });
+  p.operations["ct_src.run_length_scan"] = PrintRule::format(
+      "$r0 = ct.scan(($0,$1),0,lambda "
+      "a,n,b,m:(b,ct.where(a==b,n+m,m)),(-1,0),reverse=({reverse}!=0))[1]");
+  p.operations["ct_src.scan_sum"] =
+      PrintRule::format("$r0 = ct.cumsum($0,axis=1)");
+  p.operations["math.roundeven"] = PrintRule::format(
+      "$r0 = ct.floor($0)+ct.astype((($0-ct.floor($0))>0.5)|((($0-ct.floor($0))==0.5)&((ct.astype(ct.floor($0),ct.int32)&1)!=0)),ct.float32)");
+  p.operations["ct_src.tile_pid"] = PrintRule::local(
+      [](const LocalOpView &v, PrintPoint at, PrintContext &p) {
+    if (at != PrintPoint::Enter)
+      return llvm::Error::success();
+    int64_t axis = v.attrOfType<IntegerAttr>("axis").getInt();
+    if (v.attr("block.columns_first"))
+      axis = 1 - axis;
+    p.line(v.result(0) + " = ct.astype(ct.bid(" + std::to_string(axis) + "),ct.int64)");
+    return llvm::Error::success();
+  });
+  p.operations["arith.select"] = PrintRule::format("$r0 = ct.where($operands)");
+  // cuTile % follows the divisor's sign. KIR uses the truncating
+  // remainder. Take the modulus of nonnegative magnitudes, preserving
+  // the dividend's sign, including a negative zero.
+  p.operations["arith.remf"] = PrintRule::format(
+      "$r0 = ct.where($0 < 0.0,-((-$0)%ct.abs($1)),$0%ct.abs($1))");
+  for (auto [n, token] : {std::pair{"muli", "*"},
+                          {"addi", "+"},
+                          {"subi", "-"},
+                          {"divui", "//"},
+                          {"floordivsi", "//"},
+                          {"remui", "%"},
+                          {"remsi", "%"}})
+    p.operations["arith." + std::string(n)] =
+        PrintRule::format(std::string("$r0 = $0") + token + "$1");
+  p.operations["arith.minsi"] = PrintRule::format("$r0 = ct.minimum($operands)");
+  p.operations["arith.maxsi"] = PrintRule::format("$r0 = ct.maximum($operands)");
+  p.operations["arith.minimumf"] =
+      PrintRule::format("$r0 = ct.minimum($operands,propagate_nan=True)");
+  p.operations["arith.minnumf"] =
+      PrintRule::format("$r0 = ct.minimum($operands)");
+  p.operations["arith.maxnumf"] =
+      PrintRule::format("$r0 = ct.maximum($operands)");
+  p.operations["math.log"] = PrintRule::format("$r0 = ct.log($operands)");
+  p.operations["math.sqrt"] = PrintRule::format("$r0 = ct.sqrt($operands)");
+  p.operations["math.absf"] = PrintRule::format("$r0 = ct.abs($operands)");
+
+  // Local rules (LocalOpView only)
+  localExpr("ct_src.scaled_mma", [](const LocalOpView &v) {
+    auto fmtAttr = v.attrOfType<StringAttr>("format");
+    if (fmtAttr && fmtAttr.getValue() == "e2m1") {
+      auto aTy = cast<RankedTensorType>(v.operandType(0));
+      auto bTy = cast<RankedTensorType>(v.operandType(2));
+      int64_t m = aTy.getDimSize(0), kHalf = aTy.getDimSize(1), k = kHalf * 2,
+              n = bTy.getDimSize(1);
+      std::string lhs = "ct.reshape(unpack_from_bytes(ct.reshape(" +
+                        v.operand(0).str() + ",(" + std::to_string(m * kHalf) +
+                        ",)),ct.float4_e2m1fn),(" + std::to_string(m) + "," +
+                        std::to_string(k) + "))";
+      std::string rhs =
+          "ct.transpose(ct.reshape(unpack_from_bytes(ct.reshape(ct.transpose(" +
+          v.operand(2).str() + "),(" + std::to_string(n * kHalf) +
+          ",)),ct.float4_e2m1fn),(" + std::to_string(n) + "," +
+          std::to_string(k) + ")))";
+      return ("ct.mma_scaled(" + lhs + ",ct.bitcast(" + v.operand(1).str() +
+              ",ct.float8_e8m0fnu)," + rhs + ",ct.bitcast(" +
+              v.operand(3).str() + ",ct.float8_e8m0fnu)," +
+              v.operand(4).str() + ")");
+    }
+    return ("ct.mma_scaled(" + v.operand(0).str() + ",ct.bitcast(" +
+            v.operand(1).str() + ",ct.float8_e8m0fnu)," + v.operand(2).str() +
+            ",ct.bitcast(" + v.operand(3).str() + ",ct.float8_e8m0fnu)," +
+            v.operand(4).str() + ")");
+  });
+  localExpr("math.exp", [](const LocalOpView &v) {
+    if (viewHasFastMath(v, arith::FastMathFlags::afn)) {
+      std::string ftz = v.attr("ct_src.ftz") ? ",flush_to_zero=True" : "";
+      return ("ct.exp2((" + v.operand(0) + ")*1.4426950408889634" + ftz + ")")
+          .str();
+    }
+    return ("ct.exp(" + v.operand(0) + ")").str();
+  });
+  p.operations["builtin.module"] = PrintRule::local(
+      [](const LocalOpView &, PrintPoint at, PrintContext &c) {
+        if (at == PrintPoint::Enter) {
+          c.file = "kernel.py";
+          c.line("import cuda.tile as ct");
+          c.line("from cuda.tile._stub import unpack_from_bytes");
+        }
+        return llvm::Error::success();
+      });
+  p.operations["ct_src.runtime_source"] = PrintRule::local(
+      [](const LocalOpView &v, PrintPoint at, PrintContext &c) -> llvm::Error {
+        if (at == PrintPoint::Enter) {
+          auto impl = v.attrOfType<FlatSymbolRefAttr>("implementation");
+          if (!impl)
+            return llvm::createStringError(
+                "missing runtime_source implementation");
+          auto helper = c.source(impl.getValue());
+          if (!helper)
+            return helper.takeError();
+          c.line(*helper);
+        }
+        return llvm::Error::success();
+      });
+  p.operations["ct_src.owner_space"] = PrintRule::local(
+      [](const LocalOpView &v, PrintPoint at, PrintContext &c) {
+        if (at == PrintPoint::BeginBlock && !v.blockArguments().empty())
+          c.line(v.blockArguments()[0] + " = ct.astype(ct.bid(0),ct.int64)");
+        return llvm::Error::success();
+      });
+  intentdsl::block::registerPythonTileControl(p, "ct_src.carry_id", [](StringRef v) {
+    return ("ct.astype(" + v + ",ct.int64)").str();
+  });
+  localExpr("ct_src.e8m0", [](const LocalOpView &v) {
+    using F = intentdsl::kir::MX8Block;
+    return ("ct.bitcast(ct.where(" + v.operand(0) +
+            "==" + std::to_string(F::nan) + ",2143289344,ct.where(" +
+            v.operand(0) + "==0,4194304," + v.operand(0) +
+            "<<23)),ct.float32)")
+        .str();
+  });
+  localExpr("ct_src.expand_scale", [](const LocalOpView &v) {
+    return "ct.broadcast_to(" +
+           expand(v.operand(0).str(),
+                  v.attrOfType<IntegerAttr>("axis").getInt()) +
+           "," + dims(v.resultType(0)) + ")";
+  });
+  localExpr("ct_src.reshape", [](const LocalOpView &v) {
+    return ("ct.reshape(" + v.operand(0) + "," + dims(v.resultType(0)) + ")")
+        .str();
+  });
+  localExpr("ct_src.panel_extract", [](const LocalOpView &v) {
+    auto inTy = cast<RankedTensorType>(v.operandType(0));
+    auto outTy = cast<RankedTensorType>(v.resultType(0));
+    int64_t ax = v.attrOfType<IntegerAttr>("axis").getInt();
+    int64_t idx = v.attrOfType<IntegerAttr>("index").getInt();
+    SmallVector<std::string> coords, extDims;
+    int64_t extElems = 1;
+    for (int64_t i = 0; i < inTy.getRank(); ++i) {
+      int64_t d = i == ax ? 1 : inTy.getDimSize(i);
+      coords.push_back(i == ax ? std::to_string(idx) : "0");
+      extDims.push_back(std::to_string(d));
+      extElems *= d;
+    }
+    int64_t outElems = 1;
+    for (int64_t d : outTy.getShape())
+      outElems *= d;
+    std::string extracted = "ct.extract(" + v.operand(0).str() + ",(" +
+                            llvm::join(coords, ",") + ",),shape=(" +
+                            llvm::join(extDims, ",") + ",))";
+    if (extElems == outElems)
+      return "ct.reshape(" + extracted + "," + dims(outTy) + ")";
+    std::string unitShape =
+        outTy.getRank() == 2
+            ? "(1," + std::to_string(outTy.getDimSize(1)) + ")"
+            : "(1,)";
+    return "ct.broadcast_to(ct.reshape(" + extracted + "," + unitShape + ")," +
+           dims(outTy) + ")";
+  });
+  localExpr("ct_src.extract_column", [](const LocalOpView &v) {
+    auto rows = cast<RankedTensorType>(v.resultType(0)).getDimSize(0);
+    auto width = cast<RankedTensorType>(v.operandType(0)).getDimSize(1);
+    auto extent = std::to_string(rows);
+    std::string tile = v.operand(0).str();
+    std::string index = "ct.astype(" + v.operand(1).str() + ",ct.int32)";
+    // A dynamic extraction from a very wide tile can cause the downstream
+    // compiler to materialize thousands of alternatives at once. Factor
+    // the column into balanced subtile and lane coordinates. Both ct.extract
+    // indices are measured in subtiles, so the same column is selected.
+    if (width >= 1024 && llvm::isPowerOf2_64(width)) {
+      auto span = std::to_string(int64_t(1) << ((llvm::Log2_64(width) + 1) / 2));
+      tile = "ct.extract(" + tile + ",(0," + index + "//" + span +
+             "),shape=(" + extent + "," + span + "))";
+      index += "%" + span;
+    }
+    return "ct.reshape(ct.extract(" + tile + ",(0," + index + "),shape=(" +
+           extent + ",1)),(" + extent + ",))";
+  });
+  localExpr("ct_src.rect_read", [](const LocalOpView &v) {
+    auto coords = llvm::join(llvm::drop_begin(v.operands()), ",");
+    auto latency = v.attrOfType<IntegerAttr>("latency");
+    std::string hint =
+        latency ? ",latency=" + std::to_string(latency.getInt()) : "";
+    if (auto order = v.attrOfType<DenseI64ArrayAttr>("ct_src.order")) {
+      SmallVector<std::string> axes;
+      for (int64_t axis : order.asArrayRef())
+        axes.push_back(std::to_string(axis));
+      hint += ",order=(" + llvm::join(axes, ",") + ")";
+    }
+    return ("ct.load(" + v.operand(0) + ",(" + coords +
+            ",),shape=" + dims(v.resultType(0)) +
+            (v.attr("block.complete_rectangle") ? ",padding_mode=ct.PaddingMode.UNDETERMINED"
+                                                 : ",padding_mode=ct.PaddingMode.ZERO") +
+            hint + ",allow_tma=" +
+            (v.attrOfType<BoolAttr>("allow_tma").getValue() ? "True"
+                                                            : "False") +
+            ")")
+        .str();
+  });
+  // tileiras 1.6 deadlocks in mbarrier synchronization when a 4D TMA store
+  // follows a pipelined TMA load loop. Only separately checked complete
+  // state publications and straight-line resident rows permit bulk stores.
+  localExpr("ct_src.rect_write", [](const LocalOpView &v) {
+    auto tma = v.attrOfType<UnitAttr>("ct_src.bulk_store") ? "True" : "False";
+    return ("ct.store(" + v.operand(0) + ",(" +
+            llvm::join(llvm::drop_begin(v.operands(), 2), ",") + ",)," +
+            v.operand(1) + ",allow_tma=" + tma + ")")
+        .str();
+  });
+  localExpr("ct_src.rect_atomic_add", [](const LocalOpView &v) {
+    auto shape = cast<RankedTensorType>(v.operandType(1)).getShape();
+    return (v.operand(0) + ".tiled_view((" + std::to_string(shape[0]) + "," +
+            std::to_string(shape[1]) + ")).atomic_store_add((" + v.operand(2) + "," +
+            v.operand(3) + ")," + v.operand(1) + ")").str();
+  });
+  localExpr("ct_src.tile_axis", [](const LocalOpView &v) {
+    if (axis(v.resultType(0)) == "1")
+      return std::string("ct.full((1,),0,dtype=ct.int64)");
+    return "ct.arange(" + axis(v.resultType(0)) + ",dtype=ct.int64)";
+  });
+  localExpr("ct_src.tile_address", [](const LocalOpView &v) {
+    auto axes = v.attrOfType<DenseI64ArrayAttr>("projection");
+    auto type = dyn_cast<RankedTensorType>(v.resultType(0));
+    bool narrow = v.attrOfType<IntegerAttr>("index_bits").getInt() == 32;
+    StringRef idxTy = narrow ? "ct.int32" : "ct.int64";
+    SmallVector<std::string> coords;
+    for (auto [i, a] : llvm::enumerate(axes.asArrayRef())) {
+      bool alreadyI32 =
+          narrow && getElementTypeOrSelf(v.operandType(i + 1)).isInteger(32);
+      std::string n =
+          alreadyI32 ? v.operand(i + 1).str()
+                     : ("ct.astype(" + v.operand(i + 1) + "," + idxTy + ")").str();
+      if (type && type.getRank() == 2 && a >= 0)
+        n = expand(n, 1 - a);
+      coords.push_back(n);
+    }
+    if (v.attr("ct_src.linear_offset")) {
+      auto strides = v.attrOfType<DenseI64ArrayAttr>("strides");
+      for (auto [i, stride] : llvm::enumerate(strides.asArrayRef()))
+        if (stride != 1)
+          coords[i] += "*" + std::to_string(stride);
+      return "(" + llvm::join(coords, "+") + ",)";
+    }
+    return "(" + llvm::join(coords, ",") + ",)";
+  });
+  localExpr("ct_src.tile_read", [](const LocalOpView &v) {
+    auto latency = v.attrOfType<IntegerAttr>("ct_src.latency");
+    std::string hint =
+        latency ? ",latency=" + std::to_string(latency.getInt()) : "";
+    std::string padding = "0";
+    if (auto fill = v.attrOfType<FloatAttr>("ct_src.padding")) {
+      auto n = fill.getValue();
+      if (n.isInfinity())
+        padding = n.isNegative() ? "-float('inf')" : "float('inf')";
+      else {
+        bool losesInfo = false;
+        n.convert(llvm::APFloat::IEEEsingle(), llvm::APFloat::rmNearestTiesToEven, &losesInfo);
+        padding = intentdsl::kir::literal(FloatAttr::get(Float32Type::get(fill.getContext()), n));
+      }
+    }
+    std::string value =
+        ("ct.gather(" + v.operand(0) + "," + v.operand(1) +
+         (v.numOperands() == 3 ? ",mask=" + v.operand(2) + ",padding_value=" + padding
+                               : "") +
+         (v.attr("ct_src.in_bounds") ? ",check_bounds=False" : "") +
+         hint + ")")
+            .str();
+    return getElementTypeOrSelf(v.resultType(0)).isSignlessInteger(8)
+               ? "ct.bitcast(" + value + ",ct.int8)"
+               : value;
+  });
+  localExpr("ct_src.tile_write", [](const LocalOpView &v) {
+    // tile_read normalizes integer storage to signless arithmetic. Scatter
+    // requires the physical array dtype, including its signedness.
+    auto t = getElementTypeOrSelf(v.operandType(2));
+    auto value = v.operand(2).str();
+    if (isa<IntegerType>(t) && !t.isInteger(1)) {
+      // An 8-bit physical scalar may already encode a floating-point
+      // value. Preserve its bits across the storage boundary.
+      auto convert = t.isSignlessInteger(8) ? "ct.bitcast(" : "ct.astype(";
+      value = (convert + v.operand(2) + "," + v.operand(0) + ".dtype)").str();
+    }
+    return ("ct.scatter(" + v.operand(0) + "," + v.operand(1) + "," +
+            value + (v.numOperands() == 4 ? ",mask=" + v.operand(3) : "") +
+            (v.attr("ct_src.in_bounds") ? ",check_bounds=False" : "") + ")")
+        .str();
+  });
+  localExpr("ct_src.tile_atomic_value",[](const LocalOpView &v) {
+    auto code=v.attrOfType<StringAttr>("kind").getValue();
+    StringRef fn = code == "exchange"           ? "xchg"
+                   : code == "compare_exchange" ? "cas"
+                                                : code;
+    auto rank=cast<MemRefType>(v.operandType(0)).getRank();
+    SmallVector<std::string> indices;
+    for(int i=0;i<rank;++i)indices.push_back(("ct.where("+v.operand(2)+","+v.operand(1)+"["+std::to_string(i)+"],-1)").str());
+    std::string args=(v.operand(0)+",("+llvm::join(indices,",")+",)").str();
+    if (v.attr("zero_update"))
+      args += ",0";
+    for(unsigned i=3;i<v.numOperands();++i)args+=","+v.operand(i).str();
+    auto order=v.attrOfType<StringAttr>("ordering").getValue().upper();
+    return "ct.atomic_"+fn.str()+"("+args+",memory_order=ct.MemoryOrder."+order+",memory_scope=ct.MemoryScope.DEVICE)";
+  });
+  localExpr("ct_src.tile_atomic_add", [](const LocalOpView &v) {
+    if (v.numOperands() == 4) {
+      int rank = cast<MemRefType>(v.operandType(0)).getRank();
+      SmallVector<std::string, 4> masked;
+      for (int i = 0; i < rank; ++i)
+        masked.push_back("ct.where(" + v.operand(3).str() + "," +
+                         v.operand(1).str() + "[" + std::to_string(i) +
+                         "],-1)");
+      return ("ct.atomic_add(" + v.operand(0) + ",(" + llvm::join(masked, ",") +
+              ",)," + v.operand(2) +
+              ",check_bounds=True,memory_order=ct.MemoryOrder." +
+              v.attrOfType<StringAttr>("order").getValue().upper() + ")")
+          .str();
+    }
+    return ("ct.atomic_add(" + v.operand(0) + "," + v.operand(1) + "," +
+            v.operand(2) + ",memory_order=ct.MemoryOrder." +
+            v.attrOfType<StringAttr>("order").getValue().upper() + ")")
+        .str();
+  });
+  auto atomicFmt = [](const LocalOpView &v, StringRef fnName) -> std::string {
+    auto ord = v.attrOfType<StringAttr>("order").getValue();
+    auto sc = v.attrOfType<StringAttr>("scope").getValue();
+    std::string mo = ord == "acq_rel" ? "ct.MemoryOrder.ACQ_REL"
+                                      : "ct.MemoryOrder.RELAXED";
+    std::string ms = sc == "block" ? "ct.MemoryScope.BLOCK"
+                                   : "ct.MemoryScope.DEVICE";
+    if (v.numOperands() == 4) {
+      int rank = cast<MemRefType>(v.operandType(0)).getRank();
+      SmallVector<std::string, 4> masked;
+      for (int i = 0; i < rank; ++i)
+        masked.push_back("ct.where(" + v.operand(3).str() + "," +
+                         v.operand(1).str() + "[" + std::to_string(i) +
+                         "],-1)");
+      return (fnName + "(" + v.operand(0) + ",(" + llvm::join(masked, ",") +
+              ",)," + v.operand(2) + ",check_bounds=True,memory_order=" + mo +
+              ",memory_scope=" + ms + ")")
+          .str();
+    }
+    return (fnName + "(" + v.operand(0) + "," + v.operand(1) + "," +
+            v.operand(2) + ",memory_order=" + mo + ",memory_scope=" + ms + ")")
+        .str();
+  };
+  localExpr("ct_src.tile_atomic_fetch_add",
+            [atomicFmt](const LocalOpView &v) {
+              return atomicFmt(v, "ct.atomic_add");
+            });
+  localExpr("ct_src.tile_atomic_xchg",
+            [atomicFmt](const LocalOpView &v) {
+              return atomicFmt(v, "ct.atomic_xchg");
+            });
+  localExpr("ct_src.tile_dot", [](const LocalOpView &v) {
+    auto type = v.resultType(0);
+    auto rhs = v.attrOfType<BoolAttr>("transpose_rhs").getValue()
+                   ? ("ct.transpose(" + v.operand(1) + ")").str()
+                   : v.operand(1).str();
+    auto acc = v.numOperands() == 3
+                   ? v.operand(2).str()
+                   : "ct.full(" + dims(type) + ",0," + dtype(type) + ")";
+    return ("ct.mma(" + v.operand(0) + "," + rhs + "," + acc + ")").str();
+  });
+  p.operations["ct_src.tile_histogram"] =
+      PrintRule::format("$r0 = count_radix_tiles($0,$1,{bins})");
+  p.operations["ct_src.radix_groups"] =
+      PrintRule::format("$r0 = radix_groups($0,$1,{bins})");
+  localExpr("ct_src.tile_reduce", [](const LocalOpView &v) {
+    auto alg = v.attrOfType<StringAttr>("algebra").str(),
+         ax = std::to_string(v.attrOfType<IntegerAttr>("axis").getInt());
+    if (getElementTypeOrSelf(v.operandType(0)).isInteger(1))
+      return ("ct." + alg + "(ct.astype(" + v.operand(0) + ",ct.int32),axis=" +
+              ax + ")!=0")
+          .str();
+    return ("ct." + alg + "(" + v.operand(0) + ",axis=" + ax + ")").str();
+  });
+  localExpr("ct_src.tile_broadcast", [](const LocalOpView &v) {
+    int a = v.attrOfType<IntegerAttr>("axis").getInt();
+    auto t = v.resultType(0);
+    auto x = ("ct.astype(" + v.operand(0) + "," + dtype(t) + ")").str();
+    return "ct.broadcast_to(" + (a >= 0 ? expand(x, 1 - a) : x) + "," +
+           dims(t) + ")";
+  });
+  localExpr("ct_src.tile_prefix", [](const LocalOpView &v) {
+    return ("ct.extract(" + v.operand(0) + ",(0,),shape=" +
+            dims(v.resultType(0)) + ")")
+        .str();
+  });
+  localExpr("ct_src.drop_unit_owner", [](const LocalOpView &v) {
+    return ("ct.reshape(" + v.operand(0) + "," + dims(v.resultType(0)) + ")")
+        .str();
+  });
+  // cuTile infers int32 for a small literal even when it initializes a
+  // loop-carried index. Bitwise operations do not promote mixed operands.
+  for (auto [name, token] : {std::pair{"andi", "&"}, {"ori", "|"}, {"xori", "^"},
+                             {"shli", "<<"}, {"shrsi", ">>"}, {"shrui", ">>"}}) {
+    localExpr("arith." + std::string(name), [token](const LocalOpView &v) {
+      auto type = getElementTypeOrSelf(v.resultType(0));
+      auto arg = [&](unsigned i) {
+        return type.isIndex() || type.isInteger(64)
+                   ? ("ct.astype(" + v.operand(i) + ",ct.int64)").str()
+                   : v.operand(i).str();
+      };
+      return arg(0) + token + arg(1);
+    });
+  }
+  localExpr("arith.constant", [](const LocalOpView &v) {
+    auto val = v.attrOfType<TypedAttr>("value");
+    auto t = val.getType();
+    if (auto dense = dyn_cast<DenseElementsAttr>(val))
+      return "ct.full(" + dims(t) + "," +
+             intentdsl::kir::literal(dense.getSplatValue<TypedAttr>()) + "," +
+             dtype(t) + ")";
+    if (auto i = dyn_cast<IntegerAttr>(val)) {
+      if (t.isInteger(1))
+        return std::string(i.getValue().isZero() ? "False" : "True");
+      return std::to_string(i.getInt());
+    }
+    auto number = cast<FloatAttr>(val).getValue();
+    // Python scalar literals default to f32 in CUDA Tile. Reconstruct the
+    // declared two-byte value before it can meet a typed load at an if
+    // yield or a loop backedge. Preserve signed zero and nonfinite bits.
+    if (t.isF16() || t.isBF16())
+      return "ct.bitcast(ct.full(()," + std::to_string(number.bitcastToAPInt().getSExtValue()) +
+             ",ct.int16)," + dtype(t) + ")";
+    if (t.isF64())
+      return "ct.bitcast(ct.full(()," + std::to_string(number.bitcastToAPInt().getSExtValue()) +
+             ",ct.int64),ct.float64)";
+    if (number.isInfinity())
+      return std::string(number.isNegative() ? "-float('inf')"
+                                             : "float('inf')");
+    if (number.isNaN())
+      return std::string("float('nan')");
+    return intentdsl::kir::literal(val);
+  });
+  for (auto [n, method, tok] : {std::tuple{"mulf", "mul", "*"},
+                                {"subf", "sub", "-"},
+                                {"addf", "add", "+"}})
+    localExpr("arith." + std::string(n), [method, tok](const LocalOpView &v) {
+      if (!v.attr("ct_src.round_nearest"))
+        return (v.operand(0) + tok + v.operand(1)).str();
+      return "ct." + std::string(method) + "(" + llvm::join(v.operands(), ",") +
+             ",rounding_mode=ct.RoundingMode.RN)";
+    });
+  for (auto n :
+       {"extf", "truncf", "extsi", "index_cast", "trunci", "sitofp", "fptosi"})
+    localExpr("arith." + std::string(n), [](const LocalOpView &v) {
+      return ("ct.astype(" + v.operand(0) + "," + dtype(v.resultType(0)) + ")")
+          .str();
+    });
+  intentdsl::block::registerTileArithmetic(
+      localExpr, {"ct.astype", "ct.uint", "ct.bool_", dtype});
+  localExpr("arith.bitcast", [](const LocalOpView &v) {
+    return ("ct.bitcast(" + v.operand(0) + "," + dtype(v.resultType(0)) + ")")
+        .str();
+  });
+  localExpr("math.exp2", [](const LocalOpView &v) {
+    std::string ftz = v.attr("ct_src.ftz") ? ",flush_to_zero=True" : "";
+    return "ct.exp2(" + llvm::join(v.operands(), ",") + ftz + ")";
+  });
+  localExpr("arith.divf", [](const LocalOpView &v) {
+    bool approx = v.attrOfType<StringAttr>("ct_src.division") == "approx";
+    return "ct.truediv(" + llvm::join(v.operands(), ",") +
+           (v.attr("ct_src.ftz") ? ",flush_to_zero=True" : "") +
+           ",rounding_mode=ct.RoundingMode." + (approx ? "APPROX" : "RN") + ")";
+  });
+  p.operations["func.func"] = PrintRule::local(
+      [](const LocalOpView &v, PrintPoint at, PrintContext &c) -> llvm::Error {
+        if (at == PrintPoint::BeginBlock) {
+          if (auto arities = v.attrOfType<DenseI64ArrayAttr>("ct_src.sum_arities")) {
+            for (int64_t n : arities.asArrayRef()) {
+              SmallVector<std::string> terms, args;
+              for (int64_t i = 0; i < 2 * n; ++i)
+                args.push_back("x" + std::to_string(i));
+              for (int64_t i = 0; i < n; ++i)
+                terms.push_back(args[i] + " + " + args[i+n]);
+              c.line("@ct.function");
+              c.line("def add_fields_" + std::to_string(n) + "(" + llvm::join(args, ",") + "):");
+              c.line("    return " + llvm::join(terms, ", "));
+            }
+          }
+          bool fixed = bool(v.attr("ct_src.fixed_projection"));
+          if (fixed)
+            c.line("from typing import Annotated");
+          c.line("@ct.kernel");
+          int64_t idxBits =
+              v.attrOfType<IntegerAttr>("ct_src.index_bits").getInt();
+          SmallVector<std::string> args;
+          for (auto [name, ty] :
+               llvm::zip(v.blockArguments(), v.blockArgumentTypes())) {
+            std::string param = name;
+            if (auto view = dyn_cast<MemRefType>(ty); fixed && view && view.getRank() > 0) {
+              std::string axes = "(";
+              for (int i = 0; i < view.getRank(); ++i)
+                axes += std::to_string(i) + ",";
+              axes += ")";
+              param += ": Annotated[ct.Array,ct.ArrayAnnotation(index_dtype=ct.int" +
+                       std::to_string(idxBits) + ",static_shape_dims=" + axes +
+                       ",static_stride_dims=" + axes + ")]";
+            } else if (isa<MemRefType>(ty) && idxBits == 64)
+              param += ": ct.IndexedWithInt64[ct.Array]";
+            else if (ty.isInteger(64))
+              param += ": ct.ScalarInt64[int]";
+            else if (ty.isF16() || ty.isBF16())
+              param += "_wide";
+            args.push_back(std::move(param));
+          }
+          auto extra = v.attrOfType<ArrayAttr>("ct_src.extra_params");
+          if (!extra)
+            return llvm::createStringError("missing ct_src.extra_params");
+          for (Attribute a : extra)
+            args.push_back(cast<StringAttr>(a).str());
+          auto entryAttr = v.attrOfType<StringAttr>("ct_src.entry");
+          std::string entryName =
+              entryAttr ? entryAttr.getValue().str() : "kernel";
+          c.line("def " + entryName + "(" + llvm::join(args, ",") + "):");
+          ++c.indent;
+          for (auto [name, ty] :
+               llvm::zip(v.blockArguments(), v.blockArgumentTypes()))
+            if (ty.isF16() || ty.isBF16())
+              c.line(name + " = ct.astype(" + name + "_wide," + dtype(ty) + ")");
+        } else if (at == PrintPoint::Leave) {
+          --c.indent;
+        }
+        return llvm::Error::success();
+      });
+  p.operations["scf.for"] = PrintRule::local(
+      [](const LocalOpView &v, PrintPoint at, PrintContext &c) -> llvm::Error {
+        auto kindAttr = v.attrOfType<StringAttr>("ct_src.loop_kind");
+        if (!kindAttr)
+          return llvm::createStringError(
+              "missing ct_src.loop_kind on scf.for");
+        StringRef kind = kindAttr.getValue();
+        bool native = kind == "range_i32";
+        bool counted = kind == "range_const" || kind == "static_iter";
+        auto bounds = v.attrOfType<ArrayAttr>("ct_src.range_bounds");
+        unsigned nRes = v.numResults();
+        auto idAttr = v.attrOfType<IntegerAttr>("ct_src.carry_id");
+        if (nRes > 0 && !idAttr)
+          return llvm::createStringError(
+              "scf.for with results requires ct_src.carry_id");
+        std::string prefix =
+            idAttr ? "_carry_" + std::to_string(idAttr.getInt()) + "_" : "";
+        if (at == PrintPoint::Enter) {
+          for (unsigned i = 0; i < nRes; ++i) {
+            auto initial = v.operand(3 + i).str();
+            if (v.operandType(3 + i).isInteger(64))
+              initial = "ct.astype(" + initial + ",ct.int64)";
+            c.line(prefix + std::to_string(i) + " = " + initial);
+          }
+        } else if (at == PrintPoint::BeginBlock) {
+          auto index = v.blockArguments()[0];
+          if (native) {
+            auto i32Bound = [&](unsigned idx) -> std::string {
+              if (bounds && idx < bounds.size())
+                if (auto ia = dyn_cast<IntegerAttr>(bounds[idx]))
+                  return std::to_string(ia.getInt());
+              return "ct.astype(" + v.operand(idx).str() + ",ct.int32)";
+            };
+            c.line("for " + index + " in range(" + i32Bound(0) + "," +
+                   i32Bound(1) + "," + i32Bound(2) + "):");
+          } else if (kind == "static_iter") {
+            auto end = cast<IntegerAttr>(bounds[1]).getInt();
+            std::string values;
+            for (int64_t i = 0; i < end; ++i)
+              values += std::to_string(i) + ",";
+            c.line("for it_" + index + " in ct.static_iter((" + values + ")):");
+          } else if (counted) {
+            auto cstBound = [&](unsigned idx) {
+              return std::to_string(cast<IntegerAttr>(bounds[idx]).getInt());
+            };
+            c.line("for it_" + index + " in range(" + cstBound(0) + "," +
+                   cstBound(1) + "," + cstBound(2) + "):");
+          } else {
+            std::string ivTy =
+                v.operandType(0).isInteger(32) ? "ct.int32" : "ct.int64";
+            c.line(index + " = ct.astype(" + v.operand(0).str() + "," + ivTy +
+                   ")");
+            c.line("while " + index + " < ct.astype(" + v.operand(1).str() +
+                   "," + ivTy + "):");
+          }
+          ++c.indent;
+          if (!native && counted)
+            c.line(index + " = ct.astype(it_" + index + ",ct.int64)");
+          for (unsigned i = 0; i < nRes; ++i)
+            c.line(v.blockArguments()[1 + i] + " = " + prefix +
+                   std::to_string(i));
+        } else if (at == PrintPoint::EndBlock) {
+          if (!native && !counted) {
+            std::string ivTy =
+                v.operandType(0).isInteger(32) ? "ct.int32" : "ct.int64";
+            c.line(v.blockArguments()[0] + " += ct.astype(" +
+                   v.operand(2).str() + "," + ivTy + ")");
+          }
+          --c.indent;
+        } else if (at == PrintPoint::Leave) {
+          for (unsigned i = 0; i < nRes; ++i)
+            c.line(v.result(i).str() + " = " + prefix + std::to_string(i));
+        }
+        return llvm::Error::success();
+      });
+  rowRules(p);
+  p.package = [](DictionaryAttr attrs, const auto &files,
+                 llvm::raw_pwrite_stream &os) -> llvm::Error {
+    auto manifest = attrs.getAs<StringAttr>("ct_src.package");
+    if (!manifest)
+      return llvm::createStringError("missing cuTile package");
+    auto data = llvm::json::parse(manifest.getValue());
+    if (!data)
+      return data.takeError();
+    auto source = files.find("kernel.py");
+    if (!data->getAsObject() || source == files.end())
+      return llvm::createStringError("invalid cuTile artifact");
+    (*data->getAsObject())["source"] = source->second;
+    os << *data;
+    return llvm::Error::success();
+  };
+  intentdsl::kir::registerElementwisePrinter(p, intentdsl::kir::MathTarget::CuTile);
+
+  p.forbidCodeStringAttrs = true;
+  p.allowEnumStringAttr(
+      "ct_src.tile_program", "calling_convention",
+      {"matrix", "owners", "column_partials", "value_bounds", "split_dequant"});
+  p.allowEnumStringAttr("ct_src.tile_reduce", "algebra", {"sum", "max", "min"});
+  for (StringRef op : {"ct_src.tile_atomic_fetch_add",
+                       "ct_src.tile_atomic_xchg"}) {
+    p.allowEnumStringAttr(op, "scope", {"workgroup", "device"});
+    p.allowEnumStringAttr(
+        op, "order", {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
+  }
+  p.allowEnumStringAttr("ct_src.tile_atomic_add", "order",
+                        {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
+  p.allowEnumStringAttr("ct_src.tile_scalar_cas", "ordering",
+                        {"relaxed", "acquire", "release", "acq_rel"});
+  p.allowEnumStringAttr("ct_src.tile_atomic_value", "kind",
+                        {"add", "compare_exchange", "exchange", "and", "or",
+                         "xor", "min", "max"});
+  p.allowEnumStringAttr("ct_src.tile_atomic_value", "ordering",
+                        {"relaxed", "acquire", "release", "acq_rel"});
+  p.allowEnumStringAttr("ct_src.tile_read", "eviction_policy",
+                        {"evict_first", "evict_last"});
+  p.allowEnumStringAttr("ct_src.scaled_mma", "format",
+                        {"e2m1", "e4m3", "e5m2"});
+  p.allowEnumStringAttr("arith.divf", "ct_src.division", {"rn", "approx"});
+  p.allowEnumStringAttr("scf.for", "ct_src.loop_kind",
+                        {"range_i32", "range_const", "static_iter", "while"});
+  const std::initializer_list<StringRef> denormalModes = {
+      "ieee",
+      "preserve-sign",
+      "positive-zero",
+      "dynamic",
+      "ieee,ieee",
+      "ieee,preserve-sign",
+      "ieee,positive-zero",
+      "ieee,dynamic",
+      "preserve-sign,ieee",
+      "preserve-sign,preserve-sign",
+      "preserve-sign,positive-zero",
+      "preserve-sign,dynamic",
+      "positive-zero,ieee",
+      "positive-zero,preserve-sign",
+      "positive-zero,positive-zero",
+      "positive-zero,dynamic",
+      "dynamic,ieee",
+      "dynamic,preserve-sign",
+      "dynamic,positive-zero",
+      "dynamic,dynamic"};
+  for (StringRef op :
+       {"arith.addf", "arith.subf", "arith.mulf", "arith.divf", "math.exp",
+        "math.exp2"})
+    p.allowEnumStringAttr(op, "denormal-fp-math", denormalModes);
+  return p;
+}
+} // namespace intentdsl::cutile_pipeline

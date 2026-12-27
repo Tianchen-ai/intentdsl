@@ -1,0 +1,1728 @@
+#include "../lowering/PanelCoordinates.h"
+#include "../lowering/ProductWorkspace.h"
+#include "intentdsl/levels/structured/shared/ir/SegmentProducts.h"
+#include "intentdsl/Analysis/Access.h"
+#include "intentdsl/levels/algorithm/kir/ir/Domain.h"
+#include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "intentdsl/levels/structured/shared/ir/OnlinePair.h"
+#include "mlir/Analysis/AliasAnalysis.h"
+#include "mlir/Analysis/AliasAnalysis/LocalAliasAnalysis.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/IR/Matchers.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include <numeric>
+
+using namespace mlir;
+namespace intentdsl::dsa {
+namespace {
+bool dependsImpl(Value v, Value target,
+                 llvm::SmallPtrSetImpl<Value> &visited) {
+  if (!v)
+    return false;
+  if (v == target)
+    return true;
+  if (!visited.insert(v).second)
+    return false;
+  if (auto arg = dyn_cast<BlockArgument>(v)) {
+    if (auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp())) {
+      if (arg == loop.getInductionVar())
+        return dependsImpl(loop.getLowerBound(), target, visited) ||
+               dependsImpl(loop.getUpperBound(), target, visited) ||
+               dependsImpl(loop.getStep(), target, visited);
+      unsigned idx = arg.getArgNumber() - 1;
+      return dependsImpl(loop.getInitArgs()[idx], target, visited) ||
+             dependsImpl(loop.getBody()->getTerminator()->getOperand(idx),
+                         target, visited);
+    }
+    return false;
+  }
+  auto *op = v.getDefiningOp();
+  if (!op)
+    return false;
+  if (auto loop = dyn_cast<scf::ForOp>(op)) {
+    unsigned idx = cast<OpResult>(v).getResultNumber();
+    return dependsImpl(loop.getLowerBound(), target, visited) ||
+           dependsImpl(loop.getUpperBound(), target, visited) ||
+           dependsImpl(loop.getInitArgs()[idx], target, visited) ||
+           dependsImpl(loop.getBody()->getTerminator()->getOperand(idx), target,
+                       visited);
+  }
+  if (auto iff = dyn_cast<scf::IfOp>(op)) {
+    unsigned idx = cast<OpResult>(v).getResultNumber();
+    if (dependsImpl(iff.getCondition(), target, visited))
+      return true;
+    if (!iff.getThenRegion().empty() &&
+        dependsImpl(iff.thenBlock()->getTerminator()->getOperand(idx), target,
+                    visited))
+      return true;
+    if (!iff.getElseRegion().empty() &&
+        dependsImpl(iff.elseBlock()->getTerminator()->getOperand(idx), target,
+                    visited))
+      return true;
+    return false;
+  }
+  return llvm::any_of(op->getOperands(), [&](Value u) {
+    return dependsImpl(u, target, visited);
+  });
+}
+
+struct IntervalAlloc {
+  struct Slot {
+    unsigned start, end;
+    int64_t offset, size;
+  };
+  int64_t alignment;
+  int64_t peak = 0;
+  SmallVector<Slot> slots;
+
+  explicit IntervalAlloc(int64_t align) : alignment(std::max<int64_t>(64, align)) {}
+
+  int64_t alloc(unsigned start, unsigned end, int64_t bytes) {
+    int64_t alignedBytes = llvm::alignTo(std::max<int64_t>(bytes, 64), alignment);
+    int64_t offset = 0;
+    for (const auto &s : slots) {
+      if (s.end < start || end < s.start)
+        continue;
+      offset = llvm::alignTo(offset, alignment);
+      if (offset + alignedBytes <= s.offset)
+        break;
+      offset = std::max<int64_t>(offset, llvm::alignTo(s.offset + s.size, alignment));
+    }
+    peak = std::max(peak, offset + alignedBytes);
+    auto pos = llvm::lower_bound(slots, offset, [](const Slot &s, int64_t key) {
+      return s.offset < key;
+    });
+    slots.insert(pos, {start, end, offset, alignedBytes});
+    return offset;
+  }
+};
+
+Operation *defWithName(Value v, StringRef stripped) {
+  auto *op = v ? v.getDefiningOp() : nullptr;
+  return op && op->getName().stripDialect() == stripped ? op : nullptr;
+}
+
+bool floatConstIs(Value v, float expected) {
+  auto c = v ? v.getDefiningOp<arith::ConstantOp>() : arith::ConstantOp{};
+  auto fa = c ? dyn_cast<FloatAttr>(c.getValue()) : FloatAttr{};
+  return fa && fa.getValueAsDouble() == double(expected);
+}
+
+bool negInfConst(Value v) {
+  auto c = v ? v.getDefiningOp<arith::ConstantOp>() : arith::ConstantOp{};
+  auto fa = c ? dyn_cast<FloatAttr>(c.getValue()) : FloatAttr{};
+  return fa && fa.getValue().isNegInfinity();
+}
+} // namespace
+
+bool ownerValueDependsOn(Value v, Value target) {
+  llvm::SmallPtrSet<Value, 16> visited;
+  return dependsImpl(v, target, visited);
+}
+
+OwnerStreams ownerStreams(func::FuncOp fn,
+                          const intentdsl::compiler::TargetProfile &p) {
+  auto &space = fn.front().front();
+  if (space.hasAttr("dsa.product_tile") ||
+      !fn.getArgAttrOfType<DenseI64ArrayAttr>(0, "block.shape"))
+    return {};
+  auto abi = llvm::cantFail(
+      llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi")));
+  for (auto &arg : *abi.getAsArray())
+    if (arg.getAsObject()->getString("direction") == "InOut")
+      return {};
+
+  auto caps = p.services.get<LocalSupply>();
+  if (!caps)
+    return {};
+  int64_t limit = std::min(caps->budget, caps->capacity);
+
+  auto layout = [&](Value v, StringRef k) {
+    return fn.getArgAttrOfType<DenseI64ArrayAttr>(
+        cast<BlockArgument>(v).getArgNumber(), k);
+  };
+
+  OwnerStreams result;
+  for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
+    if (!matchPattern(loop.getLowerBound(), m_Zero()) ||
+        !matchPattern(loop.getStep(), m_One())) {
+      continue;
+    }
+    auto staticSteps = getConstantIntValue(loop.getUpperBound());
+    if (!staticSteps) {
+      auto bound = loop.getUpperBound().getDefiningOp<memref::DimOp>();
+      if (bound && isa<BlockArgument>(bound.getSource()) &&
+          bound.getConstantIndex())
+        staticSteps =
+            layout(bound.getSource(), "block.shape")[*bound.getConstantIndex()];
+    }
+    if (!staticSteps || *staticSteps <= 0 || *staticSteps > INT_MAX) {
+      continue;
+    }
+    int64_t steps = *staticSteps;
+    int64_t loopBytes = result.bytes;
+    SmallVector<StreamTransfer, 4> loopTransfers;
+    bool hasSliceStream = false;
+    for (auto &op : *loop.getBody()) {
+      SmallVector<Value> coords;
+      Value view;
+      int member = -1;
+      if (auto l = dyn_cast<memref::LoadOp>(op)) {
+        view = l.getMemref();
+        llvm::append_range(coords, l.getIndices());
+      } else if (auto s = dyn_cast<memref::StoreOp>(op)) {
+        view = s.getMemref();
+        llvm::append_range(coords, s.getIndices());
+      } else if (op.getName().stripDialect() == "slice_read") {
+        view = op.getOperand(0);
+        llvm::append_range(coords, op.getOperands().drop_front());
+        member = op.getAttrOfType<IntegerAttr>("axis").getInt();
+        coords.insert(coords.begin() + member, Value{});
+      } else if (op.getName().stripDialect() == "slice_write") {
+        continue;
+      } else {
+        continue;
+      }
+      auto axis = llvm::find(coords, loop.getInductionVar()) - coords.begin();
+      if (axis == int64_t(coords.size()) ||
+          llvm::count(coords, loop.getInductionVar()) != 1) {
+        continue;
+      }
+      if (llvm::any_of(coords, [&](Value v) {
+            return v && v != loop.getInductionVar() &&
+                   !loop.isDefinedOutsideOfLoop(v);
+          })) {
+        continue;
+      }
+      auto sh = layout(view, "block.shape"),
+           stride = layout(view, "block.strides");
+      if (steps > sh[axis] || (member >= 0 && stride[member] != 1)) {
+        continue;
+      }
+      if (isa<memref::StoreOp>(op)) {
+        if (llvm::any_of(view.getUsers(), [&](Operation *other) {
+              return other != &op && isa<memref::StoreOp>(other);
+            })) {
+          continue;
+        }
+      }
+      int64_t width = member >= 0 ? sh[member] : 1, bytes = 0;
+      loopBytes = llvm::alignTo(loopBytes, caps->alignment);
+      if (width <= 0 || __builtin_mul_overflow(width, steps, &bytes) ||
+          __builtin_mul_overflow(bytes,
+                                 (int64_t)cast<MemRefType>(view.getType())
+                                         .getElementTypeBitWidth() /
+                                     8,
+                                 &bytes))
+        return {};
+      loopTransfers.push_back({&op, loopBytes, axis, steps, width});
+      if (member >= 0)
+        hasSliceStream = true;
+      if (__builtin_add_overflow(bytes, loopBytes, &loopBytes))
+        return {};
+    }
+    if (hasSliceStream) {
+      llvm::append_range(result.transfers, loopTransfers);
+      result.bytes = loopBytes;
+    }
+  }
+  if (result.bytes > limit)
+    return {};
+  return result;
+}
+
+static std::optional<PanelFoldSupply>
+planPanelSupply(unsigned rowAxis, int64_t M, int64_t S, func::FuncOp fn,
+             const intentdsl::compiler::TargetProfile &p,
+             llvm::DenseMap<Operation *, SmallVector<int64_t>> *opOffsets) {
+  auto caps = p.services.get<LocalSupply>();
+  auto ms = p.services.get<MatrixStorage>();
+  if (!caps || !ms || ms->wramBytes <= 0 ||
+      !fn.getArgAttrOfType<DenseI64ArrayAttr>(0, "block.shape"))
+    return {};
+  auto &space = fn.front().front();
+  auto tileAttr = space.getAttrOfType<IntegerAttr>("block.owner_tile");
+  auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+  auto &bb = space.getRegion(0).front();
+  if (!tileAttr || !axes || axes.empty() || bb.getNumArguments() == 0)
+    return {};
+  int64_t tile = tileAttr.getInt();
+  auto layout = [&](Value v, StringRef k) {
+    return fn.getArgAttrOfType<DenseI64ArrayAttr>(
+        cast<BlockArgument>(v).getArgNumber(), k);
+  };
+  Value rowArg = bb.getArgument(rowAxis);
+  int64_t rowExtent =
+      layout(space.getOperand(rowAxis), "block.shape")[axes[rowAxis]];
+  int64_t stepTile = std::max(tile, M);
+  if ((tile % M && M % tile) || rowExtent < stepTile)
+    return {};
+  bool partialOwners = rowExtent % stepTile != 0;
+  std::map<int64_t, int64_t> padded;
+  auto pitch = [&](int64_t width) -> int64_t {
+    if (width == 32 || width % ms->coreGrid.filterColumns == 0)
+      return width;
+    return padded[width] = llvm::alignTo(width, ms->coreGrid.filterColumns);
+  };
+  const int64_t bank = ms->coreGrid.filterColumns;
+  if (bank <= 0 || S < bank || S % bank)
+    return {};
+  bool narrowFilter = false;
+  const int64_t divRows = std::gcd(M, caps->divisionGroupRows);
+
+  llvm::DenseSet<Operation *> ownerUniform;
+  auto rowInvariant = [&](Value v, Value loopIv = {}) {
+    if (ownerUniform.contains(v.getDefiningOp()) ||
+        !ownerValueDependsOn(v, rowArg))
+      return !loopIv || !ownerValueDependsOn(v, loopIv);
+    return false;
+  };
+
+  Type halfTy;
+  auto checkSlice = [&](Operation *sl, Value lastCoord, Value loopIv,
+                        int64_t &outerExt, int64_t &featExt) -> bool {
+    bool isWrite = sl->getName().stripDialect() == "slice_write";
+    Value view = sl->getOperand(isWrite ? 1 : 0);
+    if (!isa<BlockArgument>(view))
+      return false;
+    auto mt = cast<MemRefType>(view.getType());
+    Type et = mt.getElementType();
+    if (!(et.isF32() && (isWrite || p.features.count("f32-panel-product"))) &&
+        !et.isBF16() && !et.isF16())
+      return false;
+    if (!(isWrite && et.isF32()) && halfTy && et != halfTy)
+      return false;
+    int64_t rank = mt.getRank();
+    auto axisAttr = sl->getAttrOfType<IntegerAttr>("axis");
+    if (rank < 2 || !axisAttr || axisAttr.getInt() != rank - 1)
+      return false;
+    auto coords = sl->getOperands().drop_front(isWrite ? 2 : 1);
+    auto hit = llvm::find(coords, lastCoord);
+    if (int64_t(coords.size()) != rank - 1 || hit == coords.end() ||
+        llvm::count(coords, lastCoord) != 1)
+      return false;
+    for (Value c : coords)
+      if (c != lastCoord && !rowInvariant(c, loopIv))
+        return false;
+    auto sh = layout(view, "block.shape"), st = layout(view, "block.strides");
+    if (!sh || !st || st[rank - 1] != 1)
+      return false;
+    featExt = sh[rank - 1];
+    outerExt = sh[hit - coords.begin()];
+    if (featExt < 32)
+      return false;
+    if (!halfTy && !isWrite)
+      halfTy = et;
+    return true;
+  };
+
+  auto isScalarCompute = [](Operation &op) {
+    return op.getNumResults() == 1 && !op.getNumRegions() &&
+           op.getResult(0).getType().isIntOrIndexOrFloat() &&
+           isMemoryEffectFree(&op);
+  };
+
+  auto isRowPrefix = [&](Value cond, Value iv) {
+    auto cmp = cond.getDefiningOp<arith::CmpIOp>();
+    if (!cmp)
+      return false;
+    return (cmp.getPredicate() == arith::CmpIPredicate::sge &&
+            cmp.getLhs() == rowArg && cmp.getRhs() == iv) ||
+           (cmp.getPredicate() == arith::CmpIPredicate::sle &&
+            cmp.getLhs() == iv && cmp.getRhs() == rowArg);
+  };
+
+  // Logical axes and the SSA value that owns a local allocation. A widened
+  // view and a splat can share the allocation of their input.
+  struct Placement {
+    bool owner = false;
+    bool strip = false;
+    int64_t members = 0;
+    Value storage;
+
+    bool invariant() const { return !owner && !strip && !members; }
+    bool ownerScalar() const { return owner && !strip && !members; }
+    bool ownerPanel() const { return !strip && members; }
+    bool stripScalar() const { return strip && !members; }
+    bool storedAs(Type element) const {
+      return storage && getElementTypeOrSelf(storage.getType()) == element;
+    }
+  };
+  Type f32 = Float32Type::get(fn.getContext());
+  llvm::DenseMap<Value, Placement> vals;
+  for (Value arg : fn.getArguments())
+    vals[arg] = {};
+  for (Value arg : bb.getArguments())
+    if (arg != rowArg)
+      vals[arg] = {};
+  vals[rowArg] = {true, false, 0, {}};
+
+  struct SlotRequest {
+    Operation *op;
+    SmallVector<int64_t, 2> slotBytes;
+  };
+  SmallVector<SlotRequest, 16> slotRequests;
+  llvm::DenseMap<Operation *, int64_t> memberWidths;
+  llvm::DenseSet<Operation *> prefixRestricted;
+  llvm::DenseMap<Operation *, int64_t> pagedReads;
+  int64_t pageTableMembers = 0;
+  llvm::DenseSet<Operation *> uniformStrips;
+  bool shiftedReads = false;
+  bool needsStripIndices = false;
+  SmallVector<Operation *, 8> scratchAnchors;
+  SmallVector<Operation *, 4> invLoads;
+  int64_t wramBytes = 0;
+  int64_t ownerTransferSites = 0, ownerTransferBytes = 0;
+  int64_t stripTransferSites = 0, stripTransferBytes = 0;
+
+  auto halfBytes = [&]() -> int64_t {
+    return halfTy ? halfTy.getIntOrFloatBitWidth() / 8 : 2;
+  };
+
+  auto reserveFilter = [&](int64_t depth, int64_t columns) {
+    // The single-bank path can transpose the two roles. A complete
+    // FP16 rectangle can instead replace a sequence of bank products
+    // when it fits the target's declared WRAM capacity.
+    int64_t bytes = halfBytes();
+    wramBytes = std::max(wramBytes, bank * std::max(depth, columns) * bytes);
+    if (halfTy && halfTy.isF16() && depth > 0 && !(depth % bank) &&
+        columns > bank && !(columns % bank) &&
+        depth <= ms->wramBytes / bytes / columns)
+      wramBytes = std::max(wramBytes, depth * columns * bytes);
+  };
+
+  auto scalarSlotBytes = [&](Type t) -> int64_t {
+    if (t.isIndex() || t.getIntOrFloatBitWidth() == 64)
+      return M * 8;
+    if (t.getIntOrFloatBitWidth() == 32)
+      return M * 4;
+    if (t.getIntOrFloatBitWidth() == 16)
+      return M * 2;
+    return M;
+  };
+
+  auto checkScalarSubregion = [&](Block &subBlk, bool allowStrip) -> bool {
+    auto available = [&](Value value) {
+      auto it = vals.find(value);
+      return it != vals.end() && !it->second.members &&
+             (allowStrip || !it->second.strip);
+    };
+    llvm::DenseSet<Value> localOk;
+    for (Operation &inOp : subBlk.without_terminator()) {
+      if (!isScalarCompute(inOp))
+        return false;
+      for (Value u : inOp.getOperands()) {
+        if (u == rowArg || localOk.contains(u))
+          continue;
+        if (!available(u))
+          return false;
+      }
+      localOk.insert(inOp.getResult(0));
+    }
+    auto *term = subBlk.getTerminator();
+    if (term->getNumOperands() != 1)
+      return false;
+    Value y = term->getOperand(0);
+    if (y == rowArg || localOk.contains(y))
+      return true;
+    return available(y);
+  };
+
+  auto analyzeStripLoop = [&](scf::ForOp loop) -> bool {
+    if (!loop->hasAttr("kir.reassociate") || loop.getNumResults() == 0 ||
+        !matchPattern(loop.getStep(), m_One()))
+      return false;
+    auto okBound = [&](Value bnd) {
+      if (bnd == rowArg)
+        return true;
+      auto it = vals.find(bnd);
+      return it != vals.end() && (it->second.invariant() || it->second.ownerScalar());
+    };
+    if (!okBound(loop.getLowerBound()) || !okBound(loop.getUpperBound()))
+      return false;
+
+    llvm::DenseSet<Operation *> indexOps;
+    llvm::DenseMap<Operation *, int64_t> paged;
+    int64_t K = -1;
+    Value iv = loop.getInductionVar();
+    vals[iv] = {false, true, 0, {}};
+    loop.walk([&](Operation *sub) {
+      if (sub->getName().stripDialect() == "slice_read" &&
+          isa<BlockArgument>(sub->getOperand(0))) {
+        Type et =
+            cast<MemRefType>(sub->getOperand(0).getType()).getElementType();
+        if (!halfTy && (et.isBF16() || et.isF16()))
+          halfTy = et;
+        auto coords = sub->getOperands().drop_front();
+        auto shift = coords.empty()
+                         ? std::nullopt
+                         : panelCoordinateOffset(coords.back(), iv);
+        if (shift && (!*shift || (loop.isDefinedOutsideOfLoop(*shift) &&
+                                 rowInvariant(*shift, iv)))) {
+          auto sh = layout(sub->getOperand(0), "block.shape");
+          int64_t rank =
+              cast<MemRefType>(sub->getOperand(0).getType()).getRank();
+          if (sh && rank >= 2 && K < 0)
+            K = sh[rank - 2];
+        }
+      }
+    });
+    // A page table supplies the major coordinate. Consecutive tokens keep
+    // that entry until the remainder of the same positive divisor wraps.
+    for (Operation &read : loop.getBody()->without_terminator()) {
+      if (read.getName().stripDialect() != "slice_read")
+        continue;
+      Value view = read.getOperand(0);
+      auto coords = read.getOperands().drop_front();
+      if (coords.size() < 2)
+        continue;
+      auto rem = coords[1].getDefiningOp<arith::RemSIOp>();
+      auto cast = coords[0].getDefiningOp<arith::IndexCastOp>();
+      auto ld = cast ? cast.getIn().getDefiningOp<memref::LoadOp>()
+                     : memref::LoadOp{};
+      if (!rem || !ld || ld.getIndices().size() != 1)
+        continue;
+      auto addr = ld.getIndices()[0].getDefiningOp<arith::AddIOp>();
+      if (!addr)
+        continue;
+      Value origin = addr.getLhs();
+      auto div = addr.getRhs().getDefiningOp<arith::FloorDivSIOp>();
+      if (!div) {
+        div = addr.getLhs().getDefiningOp<arith::FloorDivSIOp>();
+        origin = addr.getRhs();
+      }
+      Value position = rem.getLhs();
+      auto shift = panelCoordinateOffset(position, iv);
+      auto dim = rem.getRhs().getDefiningOp<memref::DimOp>();
+      auto pageSize = getConstantIntValue(rem.getRhs());
+      if (!pageSize && dim && isa<BlockArgument>(dim.getSource()) &&
+          dim.getConstantIndex())
+        pageSize = layout(dim.getSource(), "block.shape")[*dim.getConstantIndex()];
+      if (!isa<BlockArgument>(ld.getMemref()) || !div ||
+          div.getLhs() != position || div.getRhs() != rem.getRhs() ||
+          !shift || (*shift && (!loop.isDefinedOutsideOfLoop(*shift) ||
+                                !rowInvariant(*shift, iv))) ||
+          !rowInvariant(origin, iv) ||
+          !isa<BlockArgument>(view) ||
+          !pageSize || *pageSize <= 0 ||
+          layout(view, "block.shape")[1] != *pageSize ||
+          !llvm::all_of(coords.drop_front(2), [&](Value c) {
+            auto i = vals.find(c);
+            return i != vals.end() && i->second.invariant();
+          }))
+        return false;
+      if (!rowInvariant(loop.getLowerBound()) ||
+          !rowInvariant(loop.getUpperBound()))
+        return false;
+      for (Operation *idx :
+           {rem.getOperation(), cast.getOperation(), ld.getOperation(),
+            addr.getOperation(), div.getOperation()})
+        indexOps.insert(idx);
+      if (*shift)
+        indexOps.insert(position.getDefiningOp());
+      if (!loop.isDefinedOutsideOfLoop(origin)) {
+        auto index = origin.getDefiningOp<arith::IndexCastOp>();
+        auto base = index ? index.getIn().getDefiningOp<memref::LoadOp>()
+                          : memref::LoadOp{};
+        if (!base || !isa<BlockArgument>(base.getMemref()))
+          return false;
+        indexOps.insert(index);
+        indexOps.insert(base);
+        invLoads.push_back(base);
+      }
+      paged[&read] = *pageSize;
+      invLoads.push_back(ld);
+      int64_t extent;
+      if (llvm::MulOverflow(layout(ld.getMemref(), "block.shape")[0],
+                            *pageSize, extent) || (K >= 0 && extent != K))
+        return false;
+      pageTableMembers = std::max(pageTableMembers, extent);
+      K = extent;
+    }
+    if (auto dimOp = loop.getUpperBound().getDefiningOp<memref::DimOp>()) {
+      if (!isa<BlockArgument>(dimOp.getSource()) || !dimOp.getConstantIndex())
+        return false;
+      auto boundType = cast<MemRefType>(dimOp.getSource().getType());
+      if (*dimOp.getConstantIndex() != size_t(boundType.getRank() - 2))
+        return false;
+      int64_t dimK =
+          layout(dimOp.getSource(), "block.shape")[*dimOp.getConstantIndex()];
+      if (K < 0)
+        K = dimK;
+      else if (dimK != K)
+        return false;
+    }
+    if (K < 0 || K > INT64_MAX - (S - 1) || !halfTy)
+      return false;
+    if (S > bank) {
+      // A widened strip either captures the entire binary32 interval or
+      // consists of whole pages. Partial first and last pages remain live
+      // bounds on the transfers. Keep narrow conversions inside their slot.
+      if (halfTy.isF32()) {
+        if (K != S)
+          return false;
+      } else if (!halfTy.isF16() || paged.empty() || K < S || M * S > 4096 ||
+                 llvm::any_of(paged, [&](auto p) { return S % p.second; }))
+        return false;
+    }
+    // A bounded strip with different active intervals per owner needs a
+    // finite-panel fallback for the value product. The existing fallback
+    // handles narrow storage; binary32 panels below span the full key range.
+    if (halfTy.isF32() || partialOwners) {
+      APInt ub;
+      if (!matchPattern(loop.getLowerBound(), m_Zero()) ||
+          !matchPattern(loop.getUpperBound(), m_ConstantInt(&ub)) ||
+          ub.getSExtValue() != K || !paged.empty()) return false;
+    }
+
+    SmallVector<int64_t, 2> carryBytes;
+    for (unsigned k = 0; k < loop.getNumResults(); ++k) {
+      Value initV = loop.getInitArgs()[k];
+      Value iterV = loop.getRegionIterArgs()[k];
+      Type resTy = loop.getResult(k).getType();
+      auto it = vals.find(initV);
+      if (it == vals.end())
+        return false;
+      if (resTy.isF32()) {
+        if (!it->second.invariant() && !it->second.ownerScalar())
+          return false;
+        carryBytes.push_back(M * 4);
+        vals[iterV] = {true, false, 0, iterV};
+      } else if (auto rt = dyn_cast<RankedTensorType>(resTy)) {
+        if (!rt.getElementType().isF32())
+          return false;
+        int64_t F = kir::memberExtent(fn, loop.getResult(k), "block.shape");
+        if (F < 32)
+          return false;
+        if ((!it->second.ownerPanel() ||
+             (it->second.storage && !it->second.storedAs(f32))) ||
+            it->second.members != F)
+          return false;
+        carryBytes.push_back(M * pitch(F) * 4);
+        vals[iterV] = {true, false, F, iterV};
+      } else {
+        return false;
+      }
+    }
+
+    Block &body = *loop.getBody();
+    auto *yieldOp = body.getTerminator();
+
+    llvm::DenseSet<Operation *> yieldCombOps;
+    llvm::DenseSet<Value> carryInputs;
+    int64_t hb = halfBytes();
+    for (unsigned k = 0; k < loop.getNumResults(); ++k) {
+      Operation *comb = yieldOp->getOperand(k).getDefiningOp();
+      if (!comb || !comb->hasOneUse() || comb->getBlock() != &body)
+        return false;
+      Value iterV = loop.getRegionIterArgs()[k];
+      if (comb->getNumOperands() != 2 ||
+          llvm::count(comb->getOperands(), iterV) != 1 ||
+          !llvm::all_of(comb->getOperandTypes(),
+                        [&](Type type) { return type == iterV.getType(); }) ||
+          !isMemoryEffectFree(comb) || comb->getNumRegions())
+        return false;
+      if (!vals[iterV].members) {
+        if (!isScalarCompute(*comb))
+          return false;
+      } else {
+        if (!comb->hasTrait<OpTrait::Elementwise>())
+          return false;
+        narrowFilter |= pitch(vals[iterV].members) < bank;
+        reserveFilter(S, pitch(vals[iterV].members));
+        Value term = comb->getOperand(comb->getOperand(0) == iterV ? 1 : 0);
+        if (llvm::any_of(loop.getRegionIterArgs(), [&](Value carry) {
+              return ownerValueDependsOn(term, carry);
+            }))
+          return false;
+        SmallVector<Value> work{term};
+        while (!work.empty()) {
+          Value value = work.pop_back_val();
+          if (!isa<ShapedType>(value.getType()) || !carryInputs.insert(value).second)
+            continue;
+          auto *def = value.getDefiningOp();
+          if (def && def->getBlock() == &body)
+            llvm::append_range(work, def->getOperands());
+        }
+      }
+      yieldCombOps.insert(comb);
+    }
+    auto allocateStripValue = [&](Operation &op) -> bool {
+      if (op.getNumResults() != 1 || op.getNumRegions() ||
+          !op.getResult(0).getType().isF32() || !isMemoryEffectFree(&op))
+        return false;
+      bool hasStripInput = false;
+      for (Value operand : op.getOperands()) {
+        auto value = vals.find(operand);
+        if (value == vals.end() || !operand.getType().isF32())
+          return false;
+        if ((value->second.stripScalar() && value->second.storedAs(f32)))
+          hasStripInput = true;
+        else if (!value->second.ownerScalar() && !value->second.invariant())
+          return false;
+      }
+      if (!hasStripInput)
+        return false;
+      slotRequests.push_back({&op, {M * S * 4}});
+      vals[op.getResult(0)] = {true, true, 0, op.getResult(0)};
+      return true;
+    };
+
+    for (Operation &bop : body.without_terminator()) {
+      if (indexOps.contains(&bop))
+        continue;
+      if (yieldCombOps.contains(&bop))
+        continue;
+      StringRef sn = bop.getName().stripDialect();
+      StringRef fnName = bop.getName().getStringRef();
+
+      if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
+        auto coords = ld.getIndices();
+        if (!ld.getType().isF32() || coords.empty() || coords.back() != iv ||
+            !isa<BlockArgument>(ld.getMemref()) ||
+            !llvm::all_of(coords.drop_back(),
+                          [&](Value v) { return rowInvariant(v, iv); }) ||
+            layout(ld.getMemref(), "block.shape").asArrayRef().back() != K)
+          return false;
+        slotRequests.push_back({&bop, {M * S * 4}});
+        vals[ld.getResult()] = {true, true, 0, ld.getResult()};
+        invLoads.push_back(&bop);
+        continue;
+      }
+      if (sn == "slice_read") {
+        int64_t kTok = 0, kFeat = 0;
+        bool gather = paged.contains(&bop);
+        if (!paged.empty() && !gather)
+          return false;
+        if (gather) {
+          auto v = bop.getOperand(0);
+          auto sh = layout(v, "block.shape");
+          kFeat = sh.asArrayRef().back();
+          kTok = K;
+          if (!halfTy ||
+              cast<MemRefType>(v.getType()).getElementType() != halfTy ||
+              layout(v, "block.strides").asArrayRef().back() != 1 ||
+              kFeat < 32 || kFeat % 32 || (kFeat > 64 && kFeat % 64) ||
+              bop.getAttrOfType<IntegerAttr>("axis").getInt() != sh.size() - 1)
+            return false;
+        }
+        if (!gather) {
+          Value coordinate = bop.getOperands().back();
+          auto shift = panelCoordinateOffset(coordinate, iv);
+          if (!shift ||
+              (*shift && (!loop.isDefinedOutsideOfLoop(*shift) ||
+                          !rowInvariant(*shift, iv) ||
+                          !rowInvariant(loop.getLowerBound()) ||
+                          !rowInvariant(loop.getUpperBound()))) ||
+              !checkSlice(&bop, coordinate, iv, kTok, kFeat))
+            return false;
+          if (*shift) {
+            shiftedReads = true;
+            uniformStrips.insert(loop);
+          }
+        }
+        if (kTok != K)
+          return false;
+        Value arithmetic = bop.getResult(0);
+        bool transpose = carryInputs.contains(arithmetic);
+        if (gather)
+          pagedReads[&bop] = paged.lookup(&bop);
+        if (gather)
+          uniformStrips.insert(loop);
+        if (transpose)
+          slotRequests.push_back({&bop, {S * pitch(kFeat) * hb,
+                                         pitch(kFeat) * S * hb}});
+        else
+          slotRequests.push_back({&bop, {S * pitch(kFeat) * hb}});
+        vals[arithmetic] = {false, true, kFeat, arithmetic};
+        int64_t panels = std::max<int64_t>(1, (K + S - 1) / S);
+        stripTransferSites += panels;
+        stripTransferBytes += K * kFeat * hb;
+        continue;
+      }
+
+      if (fnName == "arith.extf") {
+        auto it = vals.find(bop.getOperand(0));
+        if (it != vals.end() && it->second.strip && it->second.storedAs(halfTy) &&
+            getElementTypeOrSelf(bop.getResult(0)).isF32()) {
+          vals[bop.getResult(0)] = it->second;
+          continue;
+        }
+      }
+
+      if (sn == "lane_splat") {
+        auto it = vals.find(bop.getOperand(0));
+        if (it != vals.end() && it->second.stripScalar() &&
+            it->second.storedAs(halfTy)) {
+          vals[bop.getResult(0)] = it->second;
+          continue;
+        }
+        if (it != vals.end() && !it->second.members) {
+          int64_t members = kir::memberExtent(fn, bop.getResult(0), "block.shape");
+          if (members <= 0)
+            return false;
+          vals[bop.getResult(0)] = {it->second.owner, it->second.strip, members, {}};
+          continue;
+        }
+      }
+
+      if (sn == "lane_sum") {
+        auto input = vals.find(bop.getOperand(0));
+        if (input == vals.end() || !input->second.members ||
+            !bop.getResult(0).getType().isF32())
+          return false;
+        int64_t members = input->second.members;
+        memberWidths[&bop] = members;
+        slotRequests.push_back({&bop, {M * S * 4}});
+        vals[bop.getResult(0)] = {true, true, 0, bop.getResult(0)};
+        reserveFilter(pitch(members), S);
+        continue;
+      }
+
+      if (fnName == "arith.truncf") {
+        auto it = vals.find(bop.getOperand(0));
+        if (it != vals.end() && it->second.stripScalar() && it->second.storedAs(f32) &&
+            bop.getResult(0).getType() == halfTy) {
+          slotRequests.push_back({&bop, {M * S * hb}});
+          vals[bop.getResult(0)] = {true, true, 0, bop.getResult(0)};
+          continue;
+        }
+      }
+
+      if (isa<arith::CmpIOp>(bop) && isRowPrefix(bop.getResult(0), iv)) {
+        vals[bop.getResult(0)] = {true, true, 0, {}};
+        continue;
+      }
+
+      if ((fnName == "arith.index_cast" || fnName == "arith.index_castui") &&
+          bop.getOperand(0) == iv) {
+        vals[bop.getResult(0)] = {true, true, 0, {}};
+        continue;
+      }
+
+      if (fnName == "arith.sitofp" && bop.getResult(0).getType().isF32()) {
+        Value src = bop.getOperand(0);
+        auto *cast = src.getDefiningOp();
+        if (src == iv || (cast && isa<arith::IndexCastOp, arith::IndexCastUIOp>(cast) &&
+                          cast->getOperand(0) == iv)) {
+          slotRequests.push_back({&bop, {M * S * 4}});
+          needsStripIndices = true;
+          vals[bop.getResult(0)] = {true, true, 0, bop.getResult(0)};
+          continue;
+        }
+      }
+
+      if (auto br = dyn_cast<scf::IfOp>(bop)) {
+        if (br.getNumResults() != 1 || !br.getResult(0).getType().isF32() ||
+            br.getElseRegion().empty())
+          return false;
+        auto condition = vals.find(br.getCondition());
+        if (condition == vals.end() || condition->second.members ||
+            !checkScalarSubregion(*br.thenBlock(), /*allowStrip=*/true) ||
+            !checkScalarSubregion(*br.elseBlock(), /*allowStrip=*/true))
+          return false;
+        auto storedStrip = [&](Value value) {
+          auto it = vals.find(value);
+          return it != vals.end() && it->second.stripScalar() &&
+                 it->second.storedAs(f32);
+        };
+        Value pad = br.elseYield().getOperand(0);
+        bool uniformPad =
+            (vals.contains(pad) && vals.lookup(pad).invariant()) ||
+            isa_and_nonnull<arith::ConstantOp>(pad.getDefiningOp());
+        bool prefix = isRowPrefix(br.getCondition(), iv) && uniformPad;
+        llvm::DenseSet<Value> localStrips;
+        for (Operation &site : br.thenBlock()->without_terminator()) {
+          bool readsStrip = false;
+          for (Value operand : site.getOperands()) {
+            if (storedStrip(operand) || localStrips.contains(operand))
+              readsStrip = true;
+            else if (!vals.contains(operand) || vals.lookup(operand).strip ||
+                     !operand.getType().isF32())
+              prefix = false;
+          }
+          if (!readsStrip || !site.getResult(0).getType().isF32())
+            prefix = false;
+          localStrips.insert(site.getResult(0));
+        }
+        Value thenValue = br.thenYield().getOperand(0);
+        prefix &= storedStrip(thenValue) || localStrips.contains(thenValue);
+        if (!prefix) {
+          slotRequests.push_back({&bop, {M * S * 4}});
+          vals[br.getResult(0)] = {true, true, 0, br.getResult(0)};
+          continue;
+        }
+        for (Operation &inOp : br.thenBlock()->without_terminator()) {
+          slotRequests.push_back({&inOp, {M * S * 4}});
+          vals[inOp.getResult(0)] = {true, true, 0, inOp.getResult(0)};
+        }
+        slotRequests.push_back({&bop, {M * S * 4}});
+        prefixRestricted.insert(&bop);
+        vals[br.getResult(0)] = {true, true, 0, br.getResult(0)};
+        continue;
+      }
+
+      if (auto sel = dyn_cast<arith::SelectOp>(bop)) {
+        if (sel.getType().isF32() && isRowPrefix(sel.getCondition(), iv)) {
+          auto itT = vals.find(sel.getTrueValue());
+          auto itF = vals.find(sel.getFalseValue());
+          if (itT != vals.end() && itF != vals.end() &&
+              itT->second.stripScalar() && itT->second.storedAs(f32) &&
+              itF->second.invariant()) {
+            slotRequests.push_back({&bop, {M * S * 4}});
+            prefixRestricted.insert(&bop);
+            vals[sel.getResult()] = {true, true, 0, sel.getResult()};
+            continue;
+          }
+        }
+      }
+
+      if (isScalarCompute(bop) &&
+          llvm::all_of(bop.getOperands(), [&](Value u) {
+            auto it = vals.find(u);
+            return it != vals.end() && it->second.invariant();
+          })) {
+        vals[bop.getResult(0)] = {};
+        continue;
+      }
+
+      if (auto div = dyn_cast<arith::DivFOp>(bop); div &&
+          vals.count(div.getLhs()) && vals[div.getLhs()].stripScalar() && vals[div.getLhs()].storedAs(f32) &&
+          vals.count(div.getRhs()) && vals[div.getRhs()].ownerScalar()) {
+        // Grouped certification needs four vector temporaries. A scalar-row
+        // repair can reuse the same storage and needs five strips.
+        slotRequests.push_back(
+            {&bop, {M * S * 4, std::max<int64_t>(5, 4 * divRows) * S * 4}});
+        vals[div.getResult()] = {true, true, 0, div.getResult()};
+        continue;
+      }
+      if (allocateStripValue(bop))
+        continue;
+
+      if (bop.getNumResults() == 1 && !bop.getNumRegions() &&
+          isa<RankedTensorType>(bop.getResult(0).getType()) &&
+          bop.hasTrait<OpTrait::Elementwise>() && isMemoryEffectFree(&bop)) {
+        Placement result;
+        for (Value operand : bop.getOperands()) {
+          auto value = vals.find(operand);
+          if (value == vals.end() ||
+              (result.members && value->second.members &&
+               result.members != value->second.members))
+            return false;
+          result.owner |= value->second.owner;
+          result.strip |= value->second.strip;
+          result.members = std::max(result.members, value->second.members);
+        }
+        if (!result.members)
+          return false;
+        vals[bop.getResult(0)] = result;
+        continue;
+      }
+
+      // Scalar operations of the original fold map over its row/token grid.
+      // Keep address and predicate expressions in SSA; materialize numeric
+      // panels consumed by subsequent vector operations.
+      if (isScalarCompute(bop) &&
+          llvm::all_of(bop.getOperands(), [&](Value x) {
+            if (x == iv || x == rowArg) return true;
+            auto it = vals.find(x);
+            if (it == vals.end()) return false;
+            return !it->second.members &&
+                   (!it->second.strip || !it->second.storage ||
+                    it->second.storedAs(f32));
+          })) {
+        bool materialize = bop.getResult(0).getType().isF32();
+        if (materialize)
+          slotRequests.push_back({&bop, {M * S * 4}});
+        vals[bop.getResult(0)] = {true, true, 0, materialize ? bop.getResult(0) : Value{}};
+        continue;
+      }
+      return false;
+    }
+
+    for (unsigned k = 0; k < loop.getNumResults(); ++k) {
+      Operation *comb = yieldOp->getOperand(k).getDefiningOp();
+      Value iterV = loop.getRegionIterArgs()[k];
+      Value rhs =
+          comb->getOperand(0) == iterV ? comb->getOperand(1) : comb->getOperand(0);
+      auto itR = vals.find(rhs);
+      if (itR == vals.end())
+        return false;
+      if (!vals[iterV].members) {
+        if ((!itR->second.stripScalar() || !itR->second.storedAs(f32)))
+          return false;
+        vals[loop.getResult(k)] = {true, false, 0, loop.getResult(k)};
+      } else {
+        if (itR->second.members != vals[iterV].members)
+          return false;
+        vals[loop.getResult(k)] = {true, false, vals[iterV].members, loop.getResult(k)};
+      }
+    }
+
+    slotRequests.push_back({loop.getOperation(), std::move(carryBytes)});
+    scratchAnchors.push_back(loop.getOperation());
+    return true;
+  };
+
+  for (Operation &op : bb.without_terminator()) {
+    StringRef sn = op.getName().stripDialect();
+    StringRef fnName = op.getName().getStringRef();
+
+    if (auto loop = dyn_cast<scf::ForOp>(op)) {
+      if (!analyzeStripLoop(loop))
+        return {};
+      continue;
+    }
+
+    if (sn == "slice_read") {
+      int64_t qRows = 0, feat = 0;
+      if (!checkSlice(&op, rowArg, Value{}, qRows, feat) || qRows != rowExtent)
+        return {};
+      int64_t hb = halfBytes();
+      slotRequests.push_back({&op, {M * pitch(feat) * hb}});
+      vals[op.getResult(0)] = {true, false, feat, op.getResult(0)};
+      ownerTransferSites += 1;
+      ownerTransferBytes += M * feat * hb;
+      continue;
+    }
+
+    if (sn == "slice_write") {
+      int64_t yRows = 0, feat = 0;
+      auto itSrc = vals.find(op.getOperand(0));
+      if (itSrc == vals.end() ||
+          (!itSrc->second.ownerPanel() || !itSrc->second.storage) ||
+          !checkSlice(&op, rowArg, Value{}, yRows, feat) ||
+          yRows != rowExtent || feat != itSrc->second.members)
+        return {};
+      int64_t hb = halfBytes();
+      slotRequests.push_back({&op, {}});
+      ownerTransferSites += 1;
+      ownerTransferBytes += M * feat * hb;
+      continue;
+    }
+
+    if (fnName == "arith.extf" &&
+        isa<RankedTensorType>(op.getResult(0).getType())) {
+      auto it = vals.find(op.getOperand(0));
+      if (it == vals.end() || (!it->second.ownerPanel() || !it->second.storedAs(halfTy)) ||
+          !cast<RankedTensorType>(op.getResult(0).getType())
+               .getElementType()
+               .isF32())
+        return {};
+      bool onlyDotUses = !op.use_empty() &&
+                         llvm::all_of(op.getUsers(), [](Operation *u) {
+                           return isa<arith::MulFOp>(u) && u->hasOneUse() &&
+                                  u->getUsers().begin()->getName().stripDialect() ==
+                                      "lane_sum";
+                         });
+      if (onlyDotUses) {
+        vals[op.getResult(0)] = it->second;
+      } else {
+        slotRequests.push_back({&op, {M * pitch(it->second.members) * 4}});
+        vals[op.getResult(0)] = {true, false, it->second.members, op.getResult(0)};
+      }
+      continue;
+    }
+
+    if (fnName == "arith.truncf" &&
+        isa<RankedTensorType>(op.getResult(0).getType())) {
+      auto it = vals.find(op.getOperand(0));
+      if (it == vals.end() || (!it->second.ownerPanel() || !it->second.storedAs(f32)) ||
+          !halfTy ||
+          cast<RankedTensorType>(op.getResult(0).getType()).getElementType() !=
+              halfTy)
+        return {};
+      int64_t hb = halfBytes();
+      slotRequests.push_back({&op, {M * pitch(it->second.members) * hb}});
+      vals[op.getResult(0)] = {true, false, it->second.members, op.getResult(0)};
+      continue;
+    }
+
+    if (sn == "lane_splat") {
+      auto rt = dyn_cast<RankedTensorType>(op.getResult(0).getType());
+      auto it = vals.find(op.getOperand(0));
+      if (!rt || !rt.getElementType().isF32() || it == vals.end() ||
+          (!it->second.invariant() && !it->second.ownerScalar()))
+        return {};
+      int64_t feat = kir::memberExtent(fn, op.getResult(0), "block.shape");
+      vals[op.getResult(0)] = {it->second.owner, false, feat, {}};
+      continue;
+    }
+
+    if (op.getNumResults() == 1 && op.hasTrait<OpTrait::Elementwise>() &&
+        !op.getNumRegions() && isMemoryEffectFree(&op) &&
+        isa<RankedTensorType>(op.getResult(0).getType())) {
+      auto rt = cast<RankedTensorType>(op.getResult(0).getType());
+      if (!rt.getElementType().isF32())
+        return {};
+      int64_t feat = kir::memberExtent(fn, op.getResult(0), "block.shape");
+      bool hasPanelInput = false;
+      for (Value operand : op.getOperands()) {
+        auto value = vals.find(operand);
+        if (value == vals.end() || value->second.members != feat)
+          return {};
+        if (value->second.ownerPanel() && value->second.storedAs(f32))
+          hasPanelInput = true;
+        else if (!value->second.ownerPanel() || value->second.storage)
+          return {};
+      }
+      if (!hasPanelInput)
+        return {};
+      memberWidths[&op] = pitch(feat);
+      slotRequests.push_back({&op, {M * pitch(feat) * 4}});
+      vals[op.getResult(0)] = {true, false, feat, op.getResult(0)};
+      continue;
+    }
+
+    if (auto st = dyn_cast<memref::StoreOp>(op)) {
+      auto cs = st.getIndices();
+      auto it = vals.find(st.getValue());
+      if (llvm::count(cs, rowArg) != 1 || it == vals.end() ||
+          !it->second.ownerScalar() ||
+          !llvm::all_of(
+              cs, [&](Value c) { return c == rowArg || rowInvariant(c); }))
+        return {};
+      slotRequests.push_back({&op, {}});
+      continue;
+    }
+    if (auto div = dyn_cast<arith::FloorDivSIOp>(op);
+        div && div.getLhs() == rowArg) {
+      APInt group;
+      if (matchPattern(div.getRhs(), m_ConstantInt(&group)) &&
+          group.getSExtValue() > 0 && group.getSExtValue() % M == 0) {
+        slotRequests.push_back({&op, {}});
+        ownerUniform.insert(&op);
+        vals[div.getResult()] = {};
+        continue;
+      }
+    }
+    if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+      if (isa<BlockArgument>(ld.getMemref()) && ld.getType().isF32() &&
+          !ld.getIndices().empty() && ld.getIndices().back() == rowArg &&
+          llvm::all_of(ld.getIndices().drop_back(),
+                       [&](Value v) { return rowInvariant(v); })) {
+        if (partialOwners)
+          return {};
+        vals[ld.getResult()] = {true, false, 0, ld.getResult()};
+        slotRequests.push_back({&op, {M * 4}});
+        invLoads.push_back(&op);
+        continue;
+      }
+      if (!isa<BlockArgument>(ld.getMemref()) ||
+          isa<RankedTensorType>(ld.getType()) ||
+          llvm::any_of(ld.getIndices(),
+                       [&](Value c) { return !rowInvariant(c); }))
+        return {};
+      vals[ld.getResult()] = {};
+      invLoads.push_back(&op);
+      continue;
+    }
+
+    if (auto sif = dyn_cast<scf::IfOp>(op)) {
+      if (sif.getNumResults() != 1 ||
+          isa<RankedTensorType>(sif.getResult(0).getType()) ||
+          sif.getElseRegion().empty())
+        return {};
+      auto itC = vals.find(sif.getCondition());
+      if (itC == vals.end() ||
+          (!itC->second.invariant() && !itC->second.ownerScalar()) ||
+          !checkScalarSubregion(*sif.thenBlock(), /*allowStrip=*/false) ||
+          !checkScalarSubregion(*sif.elseBlock(), /*allowStrip=*/false))
+        return {};
+      slotRequests.push_back(
+          {&op, {scalarSlotBytes(sif.getResult(0).getType())}});
+      vals[sif.getResult(0)] = {true, false, 0, sif.getResult(0)};
+      continue;
+    }
+
+    if (isScalarCompute(op)) {
+      bool allInv = true, anyOwner = false;
+      for (Value u : op.getOperands()) {
+        if (u == rowArg) {
+          allInv = false;
+          anyOwner = true;
+          continue;
+        }
+        auto it = vals.find(u);
+        if (it == vals.end())
+          return {};
+        if (it->second.ownerScalar()) {
+          allInv = false;
+          anyOwner = true;
+        } else if (!it->second.invariant()) {
+          return {};
+        }
+      }
+      if (allInv) {
+        vals[op.getResult(0)] = {};
+        continue;
+      }
+      if (anyOwner) {
+        slotRequests.push_back({&op, {scalarSlotBytes(op.getResult(0).getType())}});
+        vals[op.getResult(0)] = {true, false, 0, op.getResult(0)};
+        continue;
+      }
+    }
+
+    return {};
+  }
+
+  if (!halfTy || wramBytes > ms->wramBytes || scratchAnchors.empty() ||
+      (M < 16 && ownerUniform.empty() && !shiftedReads && pagedReads.empty()))
+    return {};
+
+  // Verify via IntentDSL proveValueReplay that every resident owner_slice
+  // and replayed strip view has no intervening aliasing writes across passes.
+  {
+    auto abiSpec = fn->getAttrOfType<StringAttr>("kir.abi");
+    if (!abiSpec)
+      return {};
+    auto abiParsed = llvm::json::parse(abiSpec.getValue());
+    if (!abiParsed || !abiParsed->getAsArray() ||
+        abiParsed->getAsArray()->size() != fn.getNumArguments()) {
+      if (!abiParsed)
+        llvm::consumeError(abiParsed.takeError());
+      return {};
+    }
+    const auto &abiArr = *abiParsed->getAsArray();
+    // Reordering reads across owners also requires disjoint drains. The
+    // runtime alias groups describe storage; ABI direction alone does not.
+    SmallVector<Value> reads, writes;
+    for (const auto &rs : slotRequests) {
+      if (isa<memref::StoreOp>(rs.op) ||
+          rs.op->getName().stripDialect() == "slice_write")
+        writes.push_back(rs.op->getOperand(1));
+      else if (rs.op->getName().stripDialect() == "slice_read")
+        reads.push_back(rs.op->getOperand(0));
+    }
+    for (auto *ld : invLoads)
+      reads.push_back(ld->getOperand(0));
+    for (auto [i, v] : llvm::enumerate(writes)) {
+      auto apart = [&](Value other) {
+        return block::orderedViewsDisjoint(fn, nullptr, v, other);
+      };
+      if (!llvm::all_of(reads, apart) ||
+          !llvm::all_of(ArrayRef<Value>(writes).take_front(i), apart))
+        return {};
+      auto sh = layout(v, "block.shape"), st = layout(v, "block.strides");
+      if (!sh || !st)
+        return {};
+      SmallVector<std::pair<int64_t, int64_t>> dims;
+      for (auto [step, n] : llvm::zip(st.asArrayRef(), sh.asArrayRef()))
+        if (n > 1)
+          dims.emplace_back(step, n);
+      llvm::sort(dims);
+      int64_t span = 1;
+      for (auto [step, n] : dims) {
+        if (step < span)
+          return {};
+        span += (n - 1) * step;
+      }
+    }
+    struct PanelAliasModel {
+      func::FuncOp fn;
+      bool isDisjoint(Value a, Value b) const {
+        return block::orderedViewsDisjoint(fn, nullptr, a, b);
+      }
+      AliasResult alias(Value lhs, Value rhs) {
+        if (lhs == rhs)
+          return AliasResult::MustAlias;
+        if (isDisjoint(lhs, rhs))
+          return AliasResult::NoAlias;
+        return AliasResult::MayAlias;
+      }
+      ModRefResult getModRef(Operation *op, Value location) {
+        auto iface = dyn_cast<MemoryEffectOpInterface>(op);
+        if (!iface)
+          return op->hasTrait<OpTrait::HasRecursiveMemoryEffects>()
+                     ? ModRefResult::getNoModRef()
+                     : ModRefResult::getModAndRef();
+        SmallVector<MemoryEffects::EffectInstance, 4> effects;
+        iface.getEffects(effects);
+        ModRefResult res = ModRefResult::getNoModRef();
+        for (const auto &e : effects) {
+          Value v = e.getValue();
+          if (!v || !isDisjoint(v, location)) {
+            if (isa<MemoryEffects::Write, MemoryEffects::Free,
+                    MemoryEffects::Allocate>(e.getEffect()))
+              res = res.merge(ModRefResult::getMod());
+            if (isa<MemoryEffects::Read>(e.getEffect()))
+              res = res.merge(ModRefResult::getRef());
+          }
+        }
+        return res;
+      }
+    };
+    AliasAnalysis aa(&space);
+    aa.addAnalysisImplementation(LocalAliasAnalysis());
+    aa.addAnalysisImplementation(PanelAliasModel{fn});
+
+    for (const auto &rs : slotRequests) {
+      if (rs.op->getBlock() != &bb ||
+          rs.op->getName().stripDialect() != "slice_read")
+        continue;
+      Value view = rs.op->getOperand(0);
+      Operation *lastTopUse = nullptr;
+      SmallVector<Value, 8> wl = {rs.op->getResult(0)};
+      llvm::DenseSet<Value> seen = {rs.op->getResult(0)};
+      while (!wl.empty()) {
+        Value cur = wl.pop_back_val();
+        for (Operation *u : cur.getUsers()) {
+          Operation *top = u;
+          while (top->getBlock() != &bb && top->getParentOp())
+            top = top->getParentOp();
+          if (top->getBlock() == &bb && top != rs.op &&
+              (!lastTopUse || lastTopUse->isBeforeInBlock(top)))
+            lastTopUse = top;
+          if (u->getBlock() == &bb)
+            for (Value r : u->getResults())
+              if (seen.insert(r).second)
+                wl.push_back(r);
+        }
+      }
+      if (lastTopUse &&
+          !intentdsl::compiler::proveValueReplay(rs.op, lastTopUse, {view}, &aa)
+               .proven)
+        return {};
+    }
+    for (Operation *ldOp : invLoads) {
+      auto ba = cast<BlockArgument>(ldOp->getOperand(0));
+      auto *desc = abiArr[ba.getArgNumber()].getAsObject();
+      if (!desc || desc->getString("direction").value_or("") != "In")
+        return {};
+    }
+  }
+
+  // Assign real NRAM fragment slots by interval liveness over actual SSA uses.
+  llvm::DenseMap<Operation *, unsigned> startOrd, endOrd;
+  unsigned nextOrd = 0;
+  std::function<void(Block &)> numberBlock = [&](Block &blk) {
+    for (auto &op : blk) {
+      startOrd[&op] = nextOrd++;
+      for (auto &reg : op.getRegions())
+        for (auto &sub : reg)
+          numberBlock(sub);
+      endOrd[&op] = nextOrd++;
+    }
+  };
+  numberBlock(bb);
+
+  scf::ForOp onlinePeak;
+  std::optional<shared::OnlineScalarMass> online;
+  for (scf::ForOp loop : bb.getOps<scf::ForOp>()) {
+    if (!uniformStrips.contains(loop))
+      continue;
+    auto pair = shared::matchOnlineScalarMass(loop, "dsa.");
+    if (pair && uniformStrips.contains(pair->mass)) {
+      onlinePeak = loop;
+      online = pair;
+      break;
+    }
+  }
+
+  llvm::DenseSet<Operation *> materialized;
+  for (const auto &rs : slotRequests)
+    materialized.insert(rs.op);
+
+  // Two full-range reductions can consume the same projected prefix. The
+  // first pass always visits at least one member of an inclusive prefix.
+  // Only retain its panel if that one strip covers the complete interval.
+  Operation *savedPanel = nullptr, *reuse = nullptr;
+  if (halfTy.isF32() && !online && !shiftedReads && pagedReads.empty()) {
+    auto loops = bb.getOps<scf::ForOp>();
+    if (llvm::hasNItems(loops, 2)) {
+      auto a = *loops.begin(), b = *std::next(loops.begin());
+      auto complete = [&](scf::ForOp loop) {
+        return getConstantIntValue(loop.getLowerBound()) == 0 &&
+               getConstantIntValue(loop.getUpperBound()) == S &&
+               getConstantIntValue(loop.getStep()) == 1;
+      };
+      if (complete(a) && complete(b) && a.getNumResults() == 1) {
+        DenseMap<Value, Value> values;
+        values[a.getInductionVar()] = b.getInductionVar();
+        auto attributes = [](Operation &op) {
+          SmallVector<NamedAttribute> out;
+          for (NamedAttribute attr : op.getAttrs())
+            if (!attr.getName().strref().starts_with("dsa."))
+              out.push_back(attr);
+          return out;
+        };
+        bool contracted = false;
+        for (auto [left, right] : llvm::zip(a.getBody()->without_terminator(),
+                                            b.getBody()->without_terminator())) {
+          if (left.getName() != right.getName() || left.getNumRegions() ||
+              left.getNumResults() != 1 || !llvm::equal(left.getResultTypes(), right.getResultTypes()) ||
+              left.getNumOperands() != right.getNumOperands() ||
+              attributes(left) != attributes(right) ||
+              !llvm::all_of(llvm::zip(left.getOperands(), right.getOperands()), [&](auto pair) {
+                auto [x, y] = pair;
+                return (values.count(x) ? values.lookup(x) : x) == y;
+              }))
+            break;
+          auto code = left.getName().stripDialect();
+          if (code != "slice_read" && code != "lane_sum" &&
+              !isa<arith::MulFOp, arith::CmpIOp, arith::SelectOp>(left))
+            break;
+          values[left.getResult(0)] = right.getResult(0);
+          contracted |= code == "lane_sum";
+          auto select = dyn_cast<arith::SelectOp>(left);
+          if (!select)
+            continue;
+          auto combine = a.getBody()->back().getOperand(0).getDefiningOp<arith::MaxNumFOp>();
+          if (combine && contracted && prefixRestricted.contains(&left) &&
+              prefixRestricted.contains(&right) &&
+              llvm::is_contained(combine.getOperands(), select.getResult())) {
+            savedPanel = &left;
+            reuse = &right;
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  auto liveEndOrd = [&](Value v, Operation *defOp) {
+    unsigned hi = endOrd.lookup(defOp);
+    SmallVector<Value, 8> worklist = {v};
+    llvm::DenseSet<Value> seen = {v};
+    while (!worklist.empty()) {
+      Value cur = worklist.pop_back_val();
+      for (Operation *u : cur.getUsers()) {
+        Operation *top = u;
+        while (top->getBlock() != defOp->getBlock() && top->getParentOp())
+          top = top->getParentOp();
+        if (top->getBlock() == defOp->getBlock())
+          hi = std::max(hi, endOrd.lookup(top));
+        if (materialized.contains(u))
+          continue;
+        for (Value res : u->getResults())
+          if (seen.insert(res).second)
+            worklist.push_back(res);
+        if (isa<scf::YieldOp>(u)) {
+          Operation *parent = u->getParentOp();
+          if (isa<scf::IfOp>(parent) && !materialized.contains(parent)) {
+            for (Value res : parent->getResults())
+              if (seen.insert(res).second)
+                worklist.push_back(res);
+          }
+        }
+      }
+    }
+    return hi;
+  };
+
+  llvm::sort(slotRequests, [&](const SlotRequest &a, const SlotRequest &b) {
+    return startOrd.lookup(a.op) < startOrd.lookup(b.op);
+  });
+
+  IntervalAlloc alloc(caps->alignment);
+  llvm::DenseMap<Operation *, SmallVector<int64_t>> map;
+  for (const auto &rs : slotRequests) {
+    if (rs.slotBytes.empty())
+      continue;
+    if (rs.op == reuse) {
+      map[reuse] = map.lookup(savedPanel);
+      continue;
+    }
+    SmallVector<int64_t> offs;
+    unsigned lo = startOrd.lookup(rs.op);
+    for (unsigned i = 0; i < rs.slotBytes.size(); ++i) {
+      Value tracked =
+          rs.op->getResult(std::min<unsigned>(i, rs.op->getNumResults() - 1));
+      unsigned hi = liveEndOrd(tracked, rs.op);
+      if (rs.op == savedPanel)
+        hi = endOrd.lookup(reuse->getParentOp());
+      unsigned start = online && rs.op == online->mass && i == online->result
+                           ? startOrd.lookup(onlinePeak)
+                           : lo;
+      offs.push_back(alloc.alloc(start, hi, rs.slotBytes[i]));
+    }
+    map[rs.op] = std::move(offs);
+  }
+
+  unsigned scratchLo = ~0u, scratchHi = 0;
+  for (Operation *top : scratchAnchors) {
+    scratchLo = std::min(scratchLo, startOrd.lookup(top));
+    scratchHi = std::max(scratchHi, endOrd.lookup(top));
+  }
+  int64_t magOff = alloc.alloc(scratchLo, scratchHi, 4096 * 2);
+  int64_t flagOff = alloc.alloc(scratchLo, scratchHi, 4096 * 2);
+  // The scalar product reads the padded source until the very last dot.
+  // Its local FP32 result must not overwrite that source.
+  int64_t auxBytes = 1536 + std::max(bank * bank * halfBytes(), M * bank * 4 +
+                     (narrowFilter ? S * bank * halfBytes() : 0));
+  int64_t auxOff = alloc.alloc(scratchLo, scratchHi, auxBytes);
+
+  int64_t remaining = std::min(caps->budget, caps->capacity) - alloc.peak -
+                      (2 + needsStripIndices) * M * S * 4 -
+                      std::max<int64_t>(64, M) * 4;
+  if (remaining < 0)
+    return {};
+
+  if (opOffsets)
+    *opOffsets = std::move(map);
+
+  PanelFoldSupply res;
+  res.element = halfTy;
+  res.rowAxis = rowAxis;
+  res.rows = M;
+  res.span = S;
+  res.divisionGroupRows = divRows;
+  res.wramBytes = wramBytes;
+  res.localBytes = alloc.peak;
+  res.retainedPanel = reuse;
+  res.ownerTransferSites = ownerTransferSites;
+  res.ownerTransferBytes = ownerTransferBytes;
+  res.stripTransferSites = stripTransferSites;
+  res.stripTransferBytes = stripTransferBytes;
+  res.scratchOffsets = {magOff, flagOff, auxOff};
+  // matchOnlineScalarMass has proved the same ordered range and score DAG
+  // in both loops. A later product may require weights rounded at the
+  // final center. Retain unscaled FP32 dot results, never rounded weights.
+  // A long interval can always replay the suffix beyond local capacity.
+  if (online && halfTy.isF16() && !pagedReads.empty() && !shiftedReads &&
+      online->mass.getNumResults() > 1 &&
+      getConstantIntValue(onlinePeak.getLowerBound()) == 0 &&
+      remaining >= M * S * 4) {
+    auto projection = [&](Value score, scf::ForOp loop) -> Operation * {
+      auto scale = score.getDefiningOp<arith::MulFOp>();
+      if (!scale || scale->getBlock() != loop.getBody() ||
+          !loop.isDefinedOutsideOfLoop(scale.getRhs()))
+        return nullptr;
+      auto *sum = scale.getLhs().getDefiningOp();
+      return sum && sum->getBlock() == loop.getBody() &&
+                     sum->getName().stripDialect() == "lane_sum" &&
+                     sum->getNumOperands() == 1 && materialized.contains(sum)
+                 ? sum : nullptr;
+    };
+    auto peak = onlinePeak.getBody()->back().getOperand(0)
+                    .getDefiningOp<arith::MaxNumFOp>();
+    Value incoming = onlinePeak.getRegionIterArgs().front();
+    auto *writer = projection(peak.getLhs() == incoming ? peak.getRhs() : peak.getLhs(),
+                              onlinePeak);
+    auto *reader = projection(online->subtract->getOperand(0), online->mass);
+    auto product = reader ? reader->getOperand(0).getDefiningOp<arith::MulFOp>()
+                          : arith::MulFOp{};
+    if (writer && product && product->hasOneUse()) {
+      for (unsigned side : {0u, 1u}) {
+        Value source = product->getOperand(side);
+        auto widen = source.getDefiningOp<arith::ExtFOp>();
+        if (!widen || !widen->hasOneUse() ||
+            !online->mass.isDefinedOutsideOfLoop(product->getOperand(1 - side)))
+          continue;
+        auto *load = widen.getIn().getDefiningOp();
+        if (!load || !pagedReads.contains(load) || !load->hasOneUse() ||
+            load->getBlock() != online->mass.getBody())
+          continue;
+        int64_t segments = std::min<int64_t>(remaining / (M * S * 4),
+                                              llvm::divideCeil(pageTableMembers, S));
+        if (segments <= 0)
+          break;
+        res.cacheProducer = writer;
+        res.cacheConsumer = reader;
+        res.cacheRead = load;
+        res.scratchOffsets.append({res.localBytes, segments * S});
+        res.localBytes += segments * M * S * 4;
+        break;
+      }
+    }
+  }
+  Builder b(fn.getContext());
+  if (online) {
+    res.onlinePeak = onlinePeak;
+    res.onlineMass = online->mass;
+    res.onlineResult = online->result;
+    NamedAttrList math;
+    math.set("exponent", b.getStringAttr(online->exponent->getName().getStringRef()));
+    for (auto [key, op] : {std::pair{"exp_flags", online->exponent},
+                           std::pair{"sub_flags", online->subtract},
+                           std::pair{"add_flags", online->add}})
+      if (auto flags = op->getAttr("fastmath"))
+        math.set(key, flags);
+    if (auto mode = online->exponent->getAttr("denormal-fp-math"))
+      math.set("denormal-fp-math", mode);
+    res.onlineMath = math.getDictionary(fn.getContext());
+  }
+  for (auto [value, where] : vals) {
+    auto result = dyn_cast<OpResult>(value);
+    if (!result || !where.storage)
+      continue;
+    SmallVector<int64_t, 3> extents;
+    if (where.owner)
+      extents.push_back(M);
+    if (where.strip)
+      extents.push_back(S);
+    if (where.members)
+      extents.push_back(where.members);
+    if (extents.empty())
+      continue;
+    Type element = getElementTypeOrSelf(where.storage.getType());
+    if (element.isIndex())
+      element = b.getI64Type();
+    auto *producer = result.getOwner();
+    auto &types = res.residentTypes[producer];
+    types.resize(producer->getNumResults());
+    MemRefLayoutAttrInterface localLayout;
+    if (auto width = padded.find(where.members); width != padded.end()) {
+      SmallVector<int64_t, 3> strides(extents.size(), 1);
+      for (size_t axis = extents.size() - 1; axis > 0; --axis)
+        strides[axis - 1] = strides[axis] *
+            (axis == extents.size() - 1 ? width->second : extents[axis]);
+      localLayout = StridedLayoutAttr::get(fn.getContext(), 0, strides);
+    }
+    types[result.getResultNumber()] = MemRefType::get(
+        extents, element, localLayout, b.getStringAttr("private"));
+  }
+  res.memberWidths = std::move(memberWidths);
+  res.ownerUniform = std::move(ownerUniform);
+  res.prefixRestricted = std::move(prefixRestricted);
+  res.pagedReads = std::move(pagedReads);
+  res.needsStripIndices = needsStripIndices;
+  for (auto [logical, physical] : padded)
+    res.paddedWidths.append({logical, physical});
+  return res;
+}
+std::optional<panel::ProductFields>
+panel::ProductFields::get(func::FuncOp fn, int64_t rank,
+                          const shared::SegmentProducts &p) {
+  ProductFields result;
+  result.joinedPrefix = p.memberValidity && p.bounded && p.joined &&
+                        !p.fields && !p.groups;
+  if (!p.fields)
+    return result;
+  OpBuilder b(fn.getContext());
+  shared::FieldMaps fields{p.fields, b, fn.getLoc()};
+  if (!fields.check(fn, rank) || p.groups || p.prefixGroups ||
+      p.memberCount <= 0 || p.rowCount <= 0)
+    return {};
+  result.count = fields.count;
+  auto first = cast<ArrayAttr>(p.fields[0]);
+  auto nodes = cast<ArrayAttr>(first[0]), roots = cast<ArrayAttr>(first[1]);
+  // Every per-member term must vanish under the original prefix mask.
+  // Keep scalar logs and divisions in the publication, outside the sweep.
+  auto supported = [&](Attribute a) {
+    result.centered |= a == b.getStringAttr("centered");
+    return isa<IntegerAttr, StringAttr>(a);
+  };
+  if (roots[0] != b.getStringAttr("weight") || !llvm::all_of(roots, supported))
+    return {};
+  for (auto attr : nodes) {
+    auto node = cast<ArrayAttr>(attr);
+    if (node[0] == b.getStringAttr("restrict") && supported(node[1]))
+      continue;
+    if (node[0] != b.getStringAttr("mul") ||
+        !llvm::all_of(node.getValue().drop_front(), supported))
+      return {};
+  }
+  result.nodes = nodes.size();
+  result.outputs = cast<ArrayAttr>(cast<ArrayAttr>(p.fields[2])[1]).size();
+  auto fact = [&](Value v, StringRef key) {
+    return fn.getArgAttrOfType<DenseI64ArrayAttr>(
+        cast<BlockArgument>(v).getArgNumber(), key);
+  };
+  auto dims = fact(p.result, "block.shape");
+  if (!dims || int64_t(dims.size()) != rank + 1)
+    return {};
+  for (int64_t i = 0; i < result.outputs; ++i) {
+    auto dst = fields.destination(fn, i);
+    auto shape = fact(dst, "block.shape"), stride = fact(dst, "block.strides");
+    if (!shape || !stride || shape.asArrayRef() != dims.asArrayRef().drop_back() ||
+        stride.size() != shape.size())
+      return {};
+    int64_t pitch = 1;
+    for (int64_t j = rank; j-- > 0;) {
+      if (shape[j] <= 0 || stride[j] != pitch ||
+          __builtin_mul_overflow(pitch, shape[j], &pitch))
+        return {};
+    }
+    for (Value v : fn.getArguments())
+      if (v != dst && isa<MemRefType>(v.getType()) &&
+          !block::orderedViewsDisjoint(fn, nullptr, dst, v))
+        return {};
+  }
+  return result;
+}
+
+std::optional<PanelFoldSupply>
+panelFoldSupply(func::FuncOp fn, const intentdsl::compiler::TargetProfile &p,
+                llvm::DenseMap<Operation *, SmallVector<int64_t>> *offsets) {
+  auto axes = fn.front().front().getAttrOfType<DenseI64ArrayAttr>("axes");
+  auto &space = fn.front().front();
+  auto *caps = p.services.get<LocalSupply>();
+  auto *matrix = p.services.get<MatrixStorage>();
+  if (auto pair = shared::SegmentProducts::get(fn, space, true); pair && caps && matrix) {
+    auto fields = panel::ProductFields::get(fn, axes.size(), *pair);
+    if (!fields)
+      return {};
+    if (pair->groups) {
+      auto dims = [&](Value x) {
+        return fn.getArgAttrOfType<DenseI64ArrayAttr>(
+            cast<BlockArgument>(x).getArgNumber(), "block.shape");
+      };
+      auto rows = dims(pair->rows), keys = dims(pair->members);
+      auto values = dims(pair->values), out = dims(pair->result);
+      if (!rows || !keys || !values || !out || rows.size() != axes.size()+1 ||
+          keys.size() != rows.size() || values.size() != rows.size() ||
+          out.size() != rows.size())
+        return {};
+      for (auto [i, group] : llvm::enumerate(pair->groups.asArrayRef()))
+        if (rows[i] <= 0 || rows[i] % group || rows[i] != out[i] ||
+            keys[i] != rows[i] / group || values[i] != keys[i])
+          return {};
+    }
+    auto tile = space.getAttrOfType<IntegerAttr>("block.owner_tile");
+    int64_t bank = matrix->coreGrid.filterColumns;
+    int64_t s = pair->width, d = pair->depth, v = pair->columns;
+    if (tile && tile.getInt() > 0 && bank > 0 && s % bank == 0 &&
+        d % 32 == 0 && v % bank == 0) {
+      for (int64_t m = bank; m >= 8; m /= 2) {
+        if (pair->groups && m > 8 && m > pair->rowCount)
+          continue;
+        if (tile.getInt() % m && m % tile.getInt()) continue;
+        panel::ProductWorkspace arena(m, s, d, v, bank, *fields);
+        int64_t weights = 2 * bank * std::max(d, s);
+        int64_t bytes = arena.size + 8 * m * s + 4 * std::max<int64_t>(64, m);
+        if (bytes > std::min(caps->capacity, caps->budget) || weights > matrix->wramBytes)
+          continue;
+        PanelFoldSupply plan;
+        plan.element = Float16Type::get(fn.getContext());
+        plan.rowAxis = axes.size() - 1;
+        plan.rows = m;
+        plan.span = s;
+        plan.wramBytes = weights;
+        plan.localBytes = arena.size;
+        plan.scratchOffsets = {arena.scratch, arena.scratch, arena.temporary};
+        plan.ownerTransferSites = 2 + fields->outputs;
+        plan.ownerTransferBytes = 2 * m * (d + v) + 4 * m * fields->outputs;
+        plan.stripTransferSites = 2 * llvm::divideCeil(pair->memberCount, s);
+        plan.stripTransferBytes = 2 * pair->memberCount * (d + v);
+        return plan;
+      }
+    }
+    if (pair->groups || pair->fields)
+      return {};
+  }
+  if (axes && caps && matrix && matrix->coreGrid.filterColumns > 0)
+    for (int a = axes.size() - 1; a >= 0; --a)
+      for (int64_t m : {64, 32, 16, 8, 4, 2, 1}) {
+        auto bank = matrix->coreGrid.filterColumns;
+        if (auto plan = planPanelSupply(a, m, bank, fn, p, offsets)) {
+          if (plan->element.isF32() || !plan->pagedReads.empty()) {
+            // Expand the same owner placement only while both complete
+            // operand rectangles fit. Each attempted width recomputes SSA
+            // lifetimes, transfer bounds, and WRAM and private capacity.
+            int64_t upper = std::min(caps->budget, caps->capacity) /
+                            (2 * bank * (plan->element.getIntOrFloatBitWidth() / 8));
+            for (int64_t span = 2 * bank; span <= upper; span *= 2)
+              if (auto wider = planPanelSupply(a, m, span, fn, p, offsets))
+                plan = std::move(wider);
+          }
+          return plan;
+        }
+      }
+  return {};
+}
+} // namespace intentdsl::dsa

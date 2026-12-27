@@ -1,0 +1,43 @@
+#pragma once
+#include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+namespace intentdsl::mojo_pipeline {
+inline mlir::LogicalResult memberAccesses(mlir::func::FuncOp fn, bool assign) {
+  using namespace mlir;
+  auto &space = fn.front().front().getRegion(0).front().front();
+  auto bAttr = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
+  auto result = fn.walk([&](Operation *op) {
+    auto kind = op->getName().stripDialect();
+    bool across = bAttr && bAttr.getInt() > 1 &&
+                  !op->hasAttr("cpu.owner_common") && op->getParentOp() &&
+                  isa<scf::ForOp>(op->getParentOp()) &&
+                  op->getNumResults() == 1 &&
+                  isa<FloatType>(op->getResult(0).getType()) &&
+                  (kind == "exp" || kind == "exp2");
+    if (assign && across)
+      op->setAttr("mojo_row.pack_scalars", UnitAttr::get(op->getContext()));
+    if (op->hasAttr("mojo_row.pack_scalars") != across)
+      return WalkResult::interrupt();
+    bool vector = false;
+    if (kind == "slice_read" || kind == "slice_write") {
+      auto base =
+          cast<BlockArgument>(op->getOperand(kind == "slice_write" ? 1 : 0));
+      auto ax = op->getAttrOfType<IntegerAttr>("axis").getInt();
+      auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(base.getArgNumber(),
+                                                            "cpu.strides");
+      auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(base.getArgNumber(),
+                                                          "cpu.shape");
+      vector = strides && shape && strides[ax] == 1 && shape[ax] > 0;
+    }
+    if (assign && vector)
+      op->setAttr("mojo_row.contiguous_simd", UnitAttr::get(op->getContext()));
+    return vector == op->hasAttr("mojo_row.contiguous_simd")
+               ? WalkResult::advance()
+               : WalkResult::interrupt();
+  });
+  return result.wasInterrupted()
+             ? fn.emitError(
+                   "SIMD load/store requires a contiguous member slice")
+             : success();
+}
+} // namespace intentdsl::mojo_pipeline

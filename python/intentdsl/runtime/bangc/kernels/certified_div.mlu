@@ -1,0 +1,662 @@
+// IEEE-754 binary32 division, roundTiesToEven (cncc bang_math_decls.h).
+//   Given dividend a, divisor b, and untrusted candidate r = dst[i], lane i is
+//   accepted iff all runtime checks (D1)-(D5) in certify_div_rn_lanes pass
+//   (otherwise __cn_scalar_div_f32_rn(a, b) overwrites dst[i]):
+//     (D1) |a|_bits in [0x00800000, 0x7f800000) and |b|_bits in
+//          [0x0d800000, 0x72800000): scale = sgn(b) * 2^(127 - exp(b)) in
+//          [2^-101, 2^100] is an exact normal power of two, and b' = fl(b*scale)
+//          = b * scale in [1, 2) is exact (b' > 0). Runtime check |a'|_bits in
+//          [0x19800000, 0x72800000) on a' = fl(a * scale) guarantees a * scale
+//          experienced neither subnormal rounding/FTZ nor overflow, so a' =
+//          a * scale is exact and a / b == a' / b' identically.
+//     (D2) |r|_bits in [0x19800001, 0x72000000) and (r_bits & 0x007fffff) != 0:
+//          r is finite normal with |r| in (2^-76, 2^101) and not a power of two,
+//          so adjacent binary32 floats of r are symmetrically r - delta and
+//          r + delta with delta = ulp(r) = 2^(exp(r) - 150) in [2^-99, 2^77].
+//          Since b' > 0, the strict symmetric inequality
+//            -0.5 * b' * delta < a' - r * b' < +0.5 * b' * delta
+//          implies r - 0.5 * delta < a / b < r + 0.5 * delta, which suffices
+//          unconditionally for RN(a / b) == r (exact midpoint ties fail strict
+//          < and are resolved by exact scalar fallback).
+//     (D3) Masking b' = b_hi + b_lo and r = r_hi + r_lo with 0xfffff000U gives
+//          exact <=24-bit products P00 = b_hi*r_hi, P10 = b_hi*r_lo,
+//          P01 = r_hi*b_lo, P11 = b_lo*r_lo, all integer multiples of
+//          u0 = 2^-23 * delta >= 2^-122 > 2^-126 (no FTZ, no overflow). Runtime
+//          checks signbit(a') == signbit(P00) and -0x00800000 <= |a'|_bits -
+//          |P00|_bits <= +0x00800000 verify 0.5*|P00| <= |a'| <= 2*|P00|; since
+//          |a'| >= 0.5*|P00| >= 2^22 * delta has ulp(a') >= 0.5 * delta =
+//          2^22 * u0, Sterbenz's Lemma guarantees r0 = fl(a' - P00) = a' - P00
+//          is exact and an integer multiple of u0.
+//     (D4) Knuth TwoDiff(r0, P10) -> (sA, eA), TwoDiff(sA, P01) -> (sB, eB),
+//          TwoDiff(sB, -eA) -> (sC, eAB), and TwoDiff(sC, P11) -> (R_hi, eC).
+//          Every operand and intermediate is an integer multiple of u0 >= 2^-122
+//          > 2^-126 with magnitude < 2^104, so a' - r * b' = R_hi + eB + eAB + eC
+//          holds exactly without FTZ or overflow. Runtime checks eB == 0,
+//          eAB == 0, and eC == 0 certify R_hi == a' - r * b' with zero error.
+//     (D5) half_delta = 0.5 * delta = 2^(exp(r) - 151) in [2^-100, 2^76] is an
+//          exact normal power of two, so tau = fl(b' * half_delta) =
+//          0.5 * b' * delta in [2^-100, 2^77) is exact. Runtime symmetric check
+//          tau_bits - |R_hi|_bits >= 1 certifies -tau < a' - r * b' < +tau on
+//          both sides (and rejects Inf/NaN), proving RN(a / b) == r (0 ULP).
+
+#define BANG_TWODIFF_SE(s_out, u, v_e, t, n)                                   \
+  do {                                                                         \
+    __bang_sub(s_out, u, v_e, n);                                              \
+    __bang_add(t, s_out, v_e, n);                                              \
+    __bang_sub(u, u, t, n);                                                    \
+    __bang_sub(t, t, s_out, n);                                                \
+    __bang_sub(v_e, t, v_e, n);                                                \
+    __bang_add(v_e, u, v_e, n);                                                \
+  } while (0)
+
+
+// Unconditional symmetric runtime endpoint certification for candidate r = dst
+// against a / b (given s1 = b' = b * scale and s2 = a' = a * scale already
+// computed), writing per-lane fault flags into s5 = sc + 5 * lanes.
+__mlu_func__ void certify_div_rn_lanes(float *dst, const float *a_vec,
+                                       int a_is_vec, const float *b_vec,
+                                       float *sc, int lanes) {
+  float *s0 = sc;
+  float *s1 = sc + lanes;
+  float *s2 = sc + 2 * lanes;
+  float *s3 = sc + 3 * lanes;
+  float *s4 = sc + 4 * lanes;
+  float *s5 = sc + 5 * lanes;
+
+  // Clear fault mask s5 (s1 holds b' and s2 holds a').
+  __bang_band_scalar((int *)s5, (const int *)dst, 0, lanes);
+
+  // (D1) Normal finite dividend a and interior normal divisor b in [2^-100, 2^102).
+  if (a_is_vec) {
+    __bang_band_scalar((int *)s0, (const int *)a_vec, 0x7fffffff, lanes);
+    __bang_lt_scalar((int *)s3, (const int *)s0, 0x00800000, lanes);
+    __bang_ge_scalar((int *)s4, (const int *)s0, 0x7f800000, lanes);
+    __bang_bor((char *)s5, (const char *)s5, (const char *)s3, lanes * 4);
+    __bang_bor((char *)s5, (const char *)s5, (const char *)s4, lanes * 4);
+  }
+  __bang_band_scalar((int *)s0, (const int *)b_vec, 0x7fffffff, lanes);
+  __bang_lt_scalar((int *)s3, (const int *)s0, 0x0d800000, lanes);
+  __bang_ge_scalar((int *)s4, (const int *)s0, 0x72800000, lanes);
+  __bang_bor((char *)s5, (const char *)s5, (const char *)s3, lanes * 4);
+  __bang_bor((char *)s5, (const char *)s5, (const char *)s4, lanes * 4);
+
+  // Certify |a'| in [2^-76, 2^102), guaranteeing a' = a * scale is exact.
+  __bang_band_scalar((int *)s0, (const int *)s2, 0x7fffffff, lanes);
+  __bang_lt_scalar((int *)s3, (const int *)s0, 0x19800000, lanes);
+  __bang_ge_scalar((int *)s4, (const int *)s0, 0x72800000, lanes);
+  __bang_bor((char *)s5, (const char *)s5, (const char *)s3, lanes * 4);
+  __bang_bor((char *)s5, (const char *)s5, (const char *)s4, lanes * 4);
+
+  // (D2) Candidate |r| in (2^-76, 2^101) and non-power-of-two (M > 2^23).
+  __bang_band_scalar((int *)s0, (const int *)dst, 0x7fffffff, lanes);
+  __bang_lt_scalar((int *)s3, (const int *)s0, 0x19800001, lanes);
+  __bang_ge_scalar((int *)s4, (const int *)s0, 0x72000000, lanes);
+  __bang_bor((char *)s5, (const char *)s5, (const char *)s3, lanes * 4);
+  __bang_bor((char *)s5, (const char *)s5, (const char *)s4, lanes * 4);
+  __bang_band_scalar((int *)s3, (const int *)dst, 0x007fffff, lanes);
+  __bang_lt_scalar((int *)s3, (const int *)s3, 1, lanes);
+  __bang_bor((char *)s5, (const char *)s5, (const char *)s3, lanes * 4);
+
+  // (D3) Exact P00 = b_hi * r_hi and runtime Sterbenz check on (a', P00).
+  __bang_band_scalar((int *)s0, (const int *)s1, (int)0xfffff000U, lanes);
+  __bang_band_scalar((int *)s3, (const int *)dst, (int)0xfffff000U, lanes);
+  __bang_mul(s0, s0, s3, lanes);
+  __bang_bxor((char *)s3, (const char *)s2, (const char *)s0, lanes * 4);
+  __bang_lt_scalar((int *)s3, (const int *)s3, 0, lanes);
+  __bang_bor((char *)s5, (const char *)s5, (const char *)s3, lanes * 4);
+  __bang_band_scalar((int *)s3, (const int *)s2, 0x7fffffff, lanes);
+  __bang_band_scalar((int *)s4, (const int *)s0, 0x7fffffff, lanes);
+  __bang_mul_scalar((int *)s4, (const int *)s4, -1, lanes);
+  __bang_add((int *)s3, (const int *)s3, (const int *)s4, lanes);
+  __bang_lt_scalar((int *)s4, (const int *)s3, -0x00800000, lanes);
+  __bang_bor((char *)s5, (const char *)s5, (const char *)s4, lanes * 4);
+  __bang_ge_scalar((int *)s4, (const int *)s3, 0x00800001, lanes);
+  __bang_bor((char *)s5, (const char *)s5, (const char *)s4, lanes * 4);
+  __bang_sub(s2, s2, s0, lanes); // s2 = r0 = a' - P00 exact
+
+  // (D4) Exact 4-term Knuth TwoDiff chain for a' - r * b'; require eB == eAB == eC == 0.
+  __bang_band_scalar((int *)s0, (const int *)s1, (int)0xfffff000U, lanes);
+  __bang_sub(s1, s1, s0, lanes); // s1 = b_lo
+  __bang_band_scalar((int *)s3, (const int *)dst, (int)0xfffff000U, lanes);
+  __bang_sub(s3, dst, s3, lanes); // s3 = r_lo
+  __bang_mul(s0, s0, s3, lanes);  // s0 = P10 = b_hi * r_lo
+  BANG_TWODIFF_SE(s4, s2, s0, s3, lanes); // s4 = sA, s0 = eA
+
+  __bang_band_scalar((int *)s3, (const int *)dst, (int)0xfffff000U, lanes);
+  __bang_mul(s1, s3, s1, lanes);          // s1 = P01 = r_hi * b_lo
+  BANG_TWODIFF_SE(s2, s4, s1, s3, lanes); // s2 = sB, s1 = eB
+  __bang_band_scalar((int *)s1, (const int *)s1, 0x7fffffff, lanes);
+  __bang_bor((char *)s5, (const char *)s5, (const char *)s1, lanes * 4);
+
+  __bang_mul_scalar(s0, s0, -1.0f, lanes);
+  BANG_TWODIFF_SE(s4, s2, s0, s3, lanes); // s4 = sC, s0 = eAB
+  __bang_band_scalar((int *)s0, (const int *)s0, 0x7fffffff, lanes);
+  __bang_bor((char *)s5, (const char *)s5, (const char *)s0, lanes * 4);
+
+  __bang_band_scalar((int *)s0, (const int *)b_vec, 0x7f800000, lanes);
+  __bang_mul_scalar((int *)s0, (const int *)s0, -1, lanes);
+  __bang_add_scalar((int *)s0, (const int *)s0, 0x7f000000, lanes);
+  __bang_band_scalar((int *)s1, (const int *)b_vec, (int)0x80000000U, lanes);
+  __bang_bor((char *)s0, (const char *)s0, (const char *)s1, lanes * 4);
+  __bang_mul(s0, (float *)b_vec, s0, lanes); // s0 = b'
+  __bang_band_scalar((int *)s1, (const int *)s0, (int)0xfffff000U, lanes);
+  __bang_sub(s1, s0, s1, lanes); // s1 = b_lo (s0 keeps b')
+  __bang_band_scalar((int *)s3, (const int *)dst, (int)0xfffff000U, lanes);
+  __bang_sub(s3, dst, s3, lanes);
+  __bang_mul(s1, s1, s3, lanes);          // s1 = P11 = b_lo * r_lo
+  BANG_TWODIFF_SE(s2, s4, s1, s3, lanes); // s2 = R_hi, s1 = eC
+  __bang_band_scalar((int *)s1, (const int *)s1, 0x7fffffff, lanes);
+  __bang_bor((char *)s5, (const char *)s5, (const char *)s1, lanes * 4);
+
+  // (D5) Symmetric exact endpoint check: -tau < R_hi < +tau, tau = 0.5 * b' * ulp(r).
+  __bang_band_scalar((int *)s1, (const int *)dst, 0x7f800000, lanes);
+  __bang_add_scalar((int *)s1, (const int *)s1, -0x0c000000, lanes);
+  __bang_mul(s0, s0, s1, lanes);
+  __bang_band_scalar((int *)s2, (const int *)s2, 0x7fffffff, lanes);
+  __bang_mul_scalar((int *)s2, (const int *)s2, -1, lanes);
+  __bang_add((int *)s0, (const int *)s0, (const int *)s2, lanes);
+  __bang_lt_scalar((int *)s0, (const int *)s0, 1, lanes);
+  __bang_bor((char *)s5, (const char *)s5, (const char *)s0, lanes * 4);
+}
+
+__mlu_func__ void certified_div_rn(float *dst, const float *a, const float *b,
+                             float *sc, int live, int lanes) {
+  if (live <= 0)
+    return;
+  if (dst == a || dst == b) {
+    __sync_compute();
+    for (int i = 0; i < live; ++i)
+      dst[i] = __cn_scalar_div_f32_rn(a[i], b[i]);
+    return;
+  }
+  float *s0 = sc;
+  float *s1 = sc + lanes;
+  float *s2 = sc + 2 * lanes;
+  float *s3 = sc + 3 * lanes;
+  float *s4 = sc + 4 * lanes;
+  float *s5 = sc + 5 * lanes;
+
+  // Heuristic candidate generation (keeps s1 = b' and s2 = a' intact).
+  __bang_band_scalar((int *)s0, (const int *)b, 0x7f800000, lanes);
+  __bang_mul_scalar((int *)s0, (const int *)s0, -1, lanes);
+  __bang_add_scalar((int *)s0, (const int *)s0, 0x7f000000, lanes);
+  __bang_band_scalar((int *)s1, (const int *)b, (int)0x80000000U, lanes);
+  __bang_bor((char *)s0, (const char *)s0, (const char *)s1, lanes * 4);
+  __bang_mul(s1, (float *)b, s0, lanes);
+  __bang_mul(s2, (float *)a, s0, lanes);
+
+  __bang_active_recip(s0, s1, lanes);
+  __bang_mul(s3, s1, s0, lanes);
+  __bang_mul_scalar(s3, s3, -1.0f, lanes);
+  __bang_add_scalar(s3, s3, 2.0f, lanes);
+  __bang_mul(s0, s0, s3, lanes);
+  __bang_mul(s3, s1, s0, lanes);
+  __bang_mul_scalar(s3, s3, -1.0f, lanes);
+  __bang_add_scalar(s3, s3, 2.0f, lanes);
+  __bang_mul(s0, s0, s3, lanes);
+
+  __bang_mul(dst, s2, s0, lanes);
+  __bang_band_scalar((int *)s3, (const int *)s1, (int)0xfffff000U, lanes);
+  __bang_band_scalar((int *)s4, (const int *)dst, (int)0xfffff000U, lanes);
+  __bang_mul(s5, s3, s4, lanes);
+  __bang_sub(s5, s2, s5, lanes);
+  __bang_sub(s4, dst, s4, lanes);
+  __bang_mul(s3, s3, s4, lanes);
+  __bang_sub(s5, s5, s3, lanes);
+  __bang_band_scalar((int *)s3, (const int *)s1, (int)0xfffff000U, lanes);
+  __bang_sub(s3, s1, s3, lanes);
+  __bang_mul(s4, s3, s4, lanes);
+  __bang_sub(s5, s5, s4, lanes);
+  __bang_band_scalar((int *)s4, (const int *)dst, (int)0xfffff000U, lanes);
+  __bang_mul(s3, s3, s4, lanes);
+  __bang_sub(s5, s5, s3, lanes);
+  __bang_mul(s5, s5, s0, lanes);
+  __bang_add(dst, dst, s5, lanes);
+
+  certify_div_rn_lanes(dst, a, 1, b, sc, lanes);
+
+  __bang_ne_scalar((int *)s5, (const int *)s5, 0, lanes);
+  __bang_int322float(s0, (const int *)s5, lanes, 0);
+  unsigned bad = __bang_count(s0, live);
+  if (bad > 0) {
+    __sync_compute();
+    if (bad <= 16) {
+      for (unsigned k = 0; k < bad; ++k) {
+        unsigned idx = __bang_findfirst1(s0, live);
+        ((volatile float *)dst)[idx] = __cn_scalar_div_f32_rn(a[idx], b[idx]);
+        ((volatile float *)s0)[idx] = 0.0f;
+        __sync_compute();
+      }
+    } else {
+      for (int i = 0; i < live; ++i)
+        if (((const volatile int *)s5)[i] != 0)
+          dst[i] = __cn_scalar_div_f32_rn(a[i], b[i]);
+    }
+  }
+}
+
+__mlu_func__ void certified_div_rn(float *dst, float a, const float *b,
+                                    float *sc, int live, int lanes) {
+  if (live <= 0)
+    return;
+  union {
+    float f;
+    unsigned u;
+  } ua;
+  ua.f = a;
+  unsigned a_mag = ua.u & 0x7fffffffU;
+  if (dst == b || a_mag < 0x00800000U || a_mag >= 0x7f800000U) {
+    __sync_compute();
+    for (int i = 0; i < live; ++i)
+      dst[i] = __cn_scalar_div_f32_rn(a, b[i]);
+    return;
+  }
+  float *s0 = sc;
+  float *s1 = sc + lanes;
+  float *s2 = sc + 2 * lanes;
+  float *s3 = sc + 3 * lanes;
+  float *s4 = sc + 4 * lanes;
+  float *s5 = sc + 5 * lanes;
+
+  // Heuristic candidate generation (keeps s1 = b' and s2 = a' intact).
+  __bang_band_scalar((int *)s0, (const int *)b, 0x7f800000, lanes);
+  __bang_mul_scalar((int *)s0, (const int *)s0, -1, lanes);
+  __bang_add_scalar((int *)s0, (const int *)s0, 0x7f000000, lanes);
+  __bang_band_scalar((int *)s1, (const int *)b, (int)0x80000000U, lanes);
+  __bang_bor((char *)s0, (const char *)s0, (const char *)s1, lanes * 4);
+  __bang_mul(s1, (float *)b, s0, lanes);
+  __bang_mul_scalar(s2, s0, a, lanes);
+
+  __bang_active_recip(s0, s1, lanes);
+  __bang_mul(s3, s1, s0, lanes);
+  __bang_mul_scalar(s3, s3, -1.0f, lanes);
+  __bang_add_scalar(s3, s3, 2.0f, lanes);
+  __bang_mul(s0, s0, s3, lanes);
+  __bang_mul(s3, s1, s0, lanes);
+  __bang_mul_scalar(s3, s3, -1.0f, lanes);
+  __bang_add_scalar(s3, s3, 2.0f, lanes);
+  __bang_mul(s0, s0, s3, lanes);
+
+  __bang_mul(dst, s2, s0, lanes);
+  __bang_band_scalar((int *)s3, (const int *)s1, (int)0xfffff000U, lanes);
+  __bang_band_scalar((int *)s4, (const int *)dst, (int)0xfffff000U, lanes);
+  __bang_mul(s5, s3, s4, lanes);
+  __bang_sub(s5, s2, s5, lanes);
+  __bang_sub(s4, dst, s4, lanes);
+  __bang_mul(s3, s3, s4, lanes);
+  __bang_sub(s5, s5, s3, lanes);
+  __bang_band_scalar((int *)s3, (const int *)s1, (int)0xfffff000U, lanes);
+  __bang_sub(s3, s1, s3, lanes);
+  __bang_mul(s4, s3, s4, lanes);
+  __bang_sub(s5, s5, s4, lanes);
+  __bang_band_scalar((int *)s4, (const int *)dst, (int)0xfffff000U, lanes);
+  __bang_mul(s3, s3, s4, lanes);
+  __bang_sub(s5, s5, s3, lanes);
+  __bang_mul(s5, s5, s0, lanes);
+  __bang_add(dst, dst, s5, lanes);
+
+  certify_div_rn_lanes(dst, (const float *)0, 0, b, sc, lanes);
+
+  __bang_ne_scalar((int *)s5, (const int *)s5, 0, lanes);
+  __bang_int322float(s0, (const int *)s5, lanes, 0);
+  unsigned bad = __bang_count(s0, live);
+  if (bad > 0) {
+    __sync_compute();
+    if (bad <= 16) {
+      for (unsigned k = 0; k < bad; ++k) {
+        unsigned idx = __bang_findfirst1(s0, live);
+        ((volatile float *)dst)[idx] = __cn_scalar_div_f32_rn(a, b[idx]);
+        ((volatile float *)s0)[idx] = 0.0f;
+        __sync_compute();
+      }
+    } else {
+      for (int i = 0; i < live; ++i)
+        if (((const volatile int *)s5)[i] != 0)
+          dst[i] = __cn_scalar_div_f32_rn(a, b[i]);
+    }
+  }
+}
+
+// Scalar-divisor certificate for binary32 roundTiesToEven. The MTP-372
+// fusion instructions may round the product before the addition.
+//
+// For nonzero interior lanes set P = 2^(ilogb(|q0|) + ilogb(b)), where
+// y = RN(1/b), q0 = RN(a*y), and b is positive (after exact scaling if
+// necessary). Truncate q0 to 12 high bits and round b to a multiple of
+// 2^(ilogb(b)-11). Each high and low part has at most 12 significant
+// bits, so all four products are exact. A carry to the next binade is
+// harmless. In particular |b_lo| <= 2^(ilogb(b)-12).
+//
+// q_hi*b_hi - a is exact by Sterbenz. Adding q_lo*b_hi gives
+// q0*b_hi - a with magnitude < (2^-20 + 2^-11) P since the two rounding
+// errors in q0 give |q0*b - a| < 2^-20 P. After adding q_hi*b_lo the
+// magnitude is < (2^-20 + 2^-23) P. Both are multiples of 2^-34 P and
+// smaller than 2^-10 P, hence exact. Adding q_lo*b_lo rounds the true
+// residual once. The lower bounds on |a| and |a/b| keep the product
+// quantum 2^-46 P and its reciprocal-scaled correction normal.
+//
+// With u = 2^-24, the 8u expansion on either side covers rounding y,
+// the residual, the perturbed reciprocal and the correction product
+// ((1-8u)(1+u)^4 < 1 < (1+8u)(1-u)^4). Equal RN endpoints therefore
+// certify the quotient by monotonicity. Outside the certified interval
+// use the SDK repair path. Zero dividends are handled separately.
+__mlu_func__ float divisor_high_12(unsigned bits) {
+  union { float f; unsigned u; } hi;
+  hi.u = (bits + 0x800U) & 0xfffff000U;
+  return hi.f;
+}
+
+__mlu_func__ void certified_div_rn(float *dst, const float *a, float b,
+                                   float *sc, int live, int lanes) {
+  if (live <= 0)
+    return;
+  union {
+    float f;
+    unsigned u;
+  } ub;
+  ub.f = b;
+  unsigned b_mag = ub.u & 0x7fffffffU;
+  if (dst == a || b_mag < 0x0d800000U || b_mag >= 0x72800000U || lanes < 64 ||
+      (lanes % 64 != 0)) {
+    __sync_compute();
+    for (int i = 0; i < live; ++i)
+      dst[i] = __cn_scalar_div_f32_rn(a[i], b);
+    return;
+  }
+
+  if (ub.u >= 0x2c800000U && ub.u < 0x52800000U && (b_mag & 0x007fffffU) != 0) {
+    float y = __cn_scalar_div_f32_rn(1.0f, b);
+    float b_hi = divisor_high_12(ub.u);
+    float b_lo = b - b_hi;
+    float ny_lo = -y * (1.0f - 4.76837158203125e-7f);
+    float ny_hi = -y * (1.0f + 4.76837158203125e-7f);
+    float t1 = 0x1p-76f * b;
+    float min_a =
+        (t1 > 0x1p-76f) ? t1 : 0x1p-76f;
+    float t2 = 6.338253001141147e+29f * b;
+    float max_a =
+        (t2 < 1.7014118346046923e+38f) ? t2 : 1.7014118346046923e+38f;
+
+    float *q0 = sc;
+    float *q_hi = sc + lanes;
+    float *nrem = sc + 2 * lanes;
+    float *d2 = sc + 3 * lanes;
+
+    __bang_mul_scalar(q0, (float *)a, y, lanes);
+    __bang_band_scalar((int *)q_hi, (const int *)q0, (int)0xfffff000U, lanes);
+    __bang_sub(d2, q0, q_hi, lanes);
+    __bang_fusion(FUSION_FMS, nrem, q_hi, b_hi, (float *)a, lanes, lanes);
+    __bang_fusion(FUSION_FMA, nrem, d2, b_hi, nrem, lanes, lanes);
+    __bang_fusion(FUSION_FMA, nrem, q_hi, b_lo, nrem, lanes, lanes);
+    __bang_fusion(FUSION_FMA, nrem, d2, b_lo, nrem, lanes, lanes);
+    __bang_fusion(FUSION_FMA, dst, nrem, ny_lo, q0, lanes, lanes);
+    __bang_fusion(FUSION_FMA, d2, nrem, ny_hi, q0, lanes, lanes);
+
+    __bang_eq(d2, dst, d2, lanes);
+    if (live == lanes && lanes >= 256) {
+      // On the interior, comparing |a| against [min_a, max_a) is a
+      // single unsigned range test. AND it with the unchanged two-sided
+      // rounding test. A zero, NaN, infinity, extreme magnitude or unequal
+      // pair takes the original path below, including signed-zero repair.
+      union { float f; unsigned u; } low, high;
+      low.f = min_a;
+      high.f = max_a;
+      asm volatile("fuse.nram.u32 [%[dst]], %[n], [%[src]], "
+                   ".and(0x7fffffff), .sub(%[low]), .lt(%[span]), .mul([%[equal]]);"
+                   :: [dst]"r"(q_hi), [src]"r"(a), [n]"r"(lanes),
+                      [low]"r"(low.u), [span]"r"(high.u - low.u), [equal]"r"(d2));
+      if (__bang_count(q_hi, lanes) == (unsigned)lanes)
+        return;
+    }
+    __bang_abs(nrem, (float *)a, lanes);
+    __bang_lt_scalar(q_hi, nrem, max_a, lanes);
+    __bang_ge_scalar(q0, nrem, min_a, lanes);
+    __bang_eq_scalar(nrem, nrem, 0.0f, lanes);
+    __bang_fusion(FUSION_FAA, q0, q0, nrem, q_hi, lanes, lanes);
+    __bang_add(d2, d2, q0, lanes);
+    __bang_eq_scalar(d2, d2, 3.0f, lanes);
+    unsigned good = __bang_count(d2, live);
+    if (good == (unsigned)live)
+      return;
+
+    unsigned bad = (unsigned)live - good;
+    if (bad <= 16) {
+      __bang_eq_scalar(d2, d2, 0.0f, lanes);
+      __sync_compute();
+      for (unsigned k = 0; k < bad; ++k) {
+        unsigned idx = __bang_findfirst1(d2, live);
+        ((volatile float *)dst)[idx] = __cn_scalar_div_f32_rn(a[idx], b);
+        ((volatile float *)d2)[idx] = 0.0f;
+        __sync_compute();
+      }
+      return;
+    }
+    __sync_compute();
+    for (int i = 0; i < live; ++i)
+      if (((const volatile float *)d2)[i] == 0.0f)
+        dst[i] = __cn_scalar_div_f32_rn(a[i], b);
+    return;
+  }
+
+  union {
+    float f;
+    unsigned u;
+  } uscale, ubp;
+  uscale.u = (0x7f000000U - (ub.u & 0x7f800000U)) | (ub.u & 0x80000000U);
+  float scale = uscale.f;
+  ubp.f = b * scale;
+  float bp = ubp.f;
+
+  if ((ubp.u & 0x007fffffU) == 0) {
+    float inv_b = __cn_scalar_div_f32_rn(1.0f, b);
+    __bang_mul_scalar(dst, (float *)a, inv_b, lanes);
+    float *s0 = sc, *s1 = sc + lanes;
+    __bang_abs(s0, (float *)a, lanes);
+    __bang_abs(s1, dst, lanes);
+    __bang_ge_scalar(s1, s1, 1.1754943508222875e-38f, lanes);
+    __bang_eq_scalar(s0, s0, 0.0f, lanes);
+    __bang_add(s1, s1, s0, lanes);
+    __bang_abs(s0, (float *)a, lanes);
+    __bang_lt_scalar(s0, s0, 3.402823466e+38f, lanes);
+    __bang_mul(s1, s1, s0, lanes);
+    __bang_abs(s0, dst, lanes);
+    __bang_lt_scalar(s0, s0, 3.402823466e+38f, lanes);
+    __bang_mul(s1, s1, s0, lanes);
+    __bang_ge_scalar(s1, s1, 1.0f, lanes);
+    if (__bang_count(s1, live) == (unsigned)live)
+      return;
+    __sync_compute();
+    for (int i = 0; i < live; ++i)
+      dst[i] = __cn_scalar_div_f32_rn(a[i], b);
+    return;
+  }
+
+  float y = __cn_scalar_div_f32_rn(1.0f, bp);
+  float b_hi = divisor_high_12(ubp.u);
+  float b_lo = bp - b_hi;
+  float ny_lo = -y * (1.0f - 4.76837158203125e-7f);
+  float ny_hi = -y * (1.0f + 4.76837158203125e-7f);
+  float abs_scale = scale < 0.0f ? -scale : scale;
+  float t1 = 1.1754943508222875e-38f * abs_scale;
+  float min_ap = (t1 > 0x1p-76f) ? t1 : 0x1p-76f;
+  float t2 = 1.7014118346046923e+38f * abs_scale;
+  float max_ap = (t2 < 1.2676506002282294e+30f) ? t2 : 1.2676506002282294e+30f;
+
+  float *ap = sc;
+  float *q0 = sc + lanes;
+  float *q_hi = sc + 2 * lanes;
+  float *nrem = sc + 3 * lanes;
+  float *d2 = sc + 4 * lanes;
+
+  __bang_mul_scalar(ap, (float *)a, scale, lanes);
+  __bang_mul_scalar(q0, ap, y, lanes);
+  __bang_band_scalar((int *)q_hi, (const int *)q0, (int)0xfffff000U, lanes);
+  __bang_sub(d2, q0, q_hi, lanes);
+  __bang_fusion(FUSION_FMS, nrem, q_hi, b_hi, ap, lanes, lanes);
+  __bang_fusion(FUSION_FMA, nrem, d2, b_hi, nrem, lanes, lanes);
+  __bang_fusion(FUSION_FMA, nrem, q_hi, b_lo, nrem, lanes, lanes);
+  __bang_fusion(FUSION_FMA, nrem, d2, b_lo, nrem, lanes, lanes);
+  __bang_fusion(FUSION_FMA, dst, nrem, ny_lo, q0, lanes, lanes);
+  __bang_fusion(FUSION_FMA, d2, nrem, ny_hi, q0, lanes, lanes);
+
+  __bang_eq(d2, dst, d2, lanes);
+  __bang_abs(nrem, ap, lanes);
+  __bang_lt_scalar(q_hi, nrem, max_ap, lanes);
+  __bang_ge_scalar(q0, nrem, min_ap, lanes);
+  __bang_eq_scalar(nrem, (float *)a, 0.0f, lanes);
+  __bang_fusion(FUSION_FAA, q0, q0, nrem, q_hi, lanes, lanes);
+  __bang_add(d2, d2, q0, lanes);
+  __bang_eq_scalar(d2, d2, 3.0f, lanes);
+  unsigned good = __bang_count(d2, live);
+  if (good == (unsigned)live)
+    return;
+
+  unsigned bad = (unsigned)live - good;
+  if (bad <= 16) {
+    __bang_eq_scalar(d2, d2, 0.0f, lanes);
+    __sync_compute();
+    for (unsigned k = 0; k < bad; ++k) {
+      unsigned idx = __bang_findfirst1(d2, live);
+      ((volatile float *)dst)[idx] = __cn_scalar_div_f32_rn(a[idx], b);
+      ((volatile float *)d2)[idx] = 0.0f;
+      __sync_compute();
+    }
+    return;
+  }
+  __sync_compute();
+  for (int i = 0; i < live; ++i)
+    if (((const volatile float *)d2)[i] == 0.0f)
+      dst[i] = __cn_scalar_div_f32_rn(a[i], b);
+}
+
+__mlu_func__ void group_div_rn(float *dst, const float *a, const float *b_rows,
+                               float *sc, int members, int pitch) {
+  if (members <= 0 || pitch <= 0)
+    return;
+  if (members == 1 || members > 8 || dst == a || pitch < 64 || (pitch % 64 != 0)) {
+    for (int h = 0; h < members; ++h)
+      certified_div_rn(dst + h * pitch, a + h * pitch, b_rows[h], sc, pitch,
+                       pitch);
+    return;
+  }
+  float min_a = 0x1p-76f;
+  float max_a = 1.7014118346046923e+38f;
+  float ys[8];
+  // For a positive finite divisor, RN(+/-0 / b) preserves the numerator
+  // bits. Test magnitudes as integers so subnormals cannot compare as zero.
+  int total = members * pitch;
+  __bang_band_scalar((int *)sc, (const int *)a, 0x7fffffff, total);
+  __bang_eq_scalar((int *)sc, (int *)sc, 0, total);
+  __bang_int322float(sc + total, (int *)sc, total, 0);
+  if (__bang_count(sc + total, total) == (unsigned)total) {
+    int positive_finite = 1;
+    for (int h = 0; h < members; ++h) {
+      union { float f; unsigned u; } b;
+      b.f = b_rows[h];
+      positive_finite &= b.u > 0 && b.u < 0x7f800000u;
+    }
+    if (positive_finite) {
+      __bang_bor_scalar((int *)dst, (const int *)a, 0, total);
+      return;
+    }
+  }
+  for (int h = 0; h < members; ++h) {
+    union {
+      float f;
+      unsigned u;
+    } ub;
+    ub.f = b_rows[h];
+    if (ub.u < 0x2c800000U || ub.u >= 0x52800000U ||
+        (ub.u & 0x007fffffU) == 0) {
+      for (int r = 0; r < members; ++r)
+        certified_div_rn(dst + r * pitch, a + r * pitch, b_rows[r], sc, pitch,
+                         pitch);
+      return;
+    }
+    float t1 = 0x1p-76f * ub.f;
+    if (t1 > min_a)
+      min_a = t1;
+    float t2 = 6.338253001141147e+29f * ub.f;
+    if (t2 < max_a)
+      max_a = t2;
+    ys[h] = __cn_scalar_div_f32_rn(1.0f, ub.f);
+  }
+  if (!(min_a < max_a)) {
+    for (int h = 0; h < members; ++h)
+      certified_div_rn(dst + h * pitch, a + h * pitch, b_rows[h], sc, pitch,
+                       pitch);
+    return;
+  }
+
+  float *q0 = sc;
+  float *q_hi = sc + total;
+  float *nrem = sc + 2 * total;
+  float *d2 = sc + 3 * total;
+
+  for (int h = 0; h < members; ++h)
+    __bang_mul_scalar(q0 + h * pitch, (float *)(a + h * pitch), ys[h], pitch);
+  __bang_band_scalar((int *)q_hi, (const int *)q0, (int)0xfffff000U, total);
+  __bang_sub(d2, q0, q_hi, total);
+  for (int h = 0; h < members; ++h) {
+    float b = b_rows[h];
+    float y = ys[h];
+    union {
+      float f;
+      unsigned u;
+    } ub;
+    ub.f = b;
+    float b_hi = divisor_high_12(ub.u);
+    float b_lo = b - b_hi;
+    float ny_lo = -y * (1.0f - 4.76837158203125e-7f);
+    float ny_hi = -y * (1.0f + 4.76837158203125e-7f);
+    int off = h * pitch;
+    __bang_fusion(FUSION_FMS, nrem + off, q_hi + off, b_hi, (float *)(a + off),
+                  pitch, pitch);
+    __bang_fusion(FUSION_FMA, nrem + off, d2 + off, b_hi, nrem + off, pitch,
+                  pitch);
+    __bang_fusion(FUSION_FMA, nrem + off, q_hi + off, b_lo, nrem + off, pitch,
+                  pitch);
+    __bang_fusion(FUSION_FMA, nrem + off, d2 + off, b_lo, nrem + off, pitch,
+                  pitch);
+    __bang_fusion(FUSION_FMA, dst + off, nrem + off, ny_lo, q0 + off, pitch,
+                  pitch);
+    __bang_fusion(FUSION_FMA, d2 + off, nrem + off, ny_hi, q0 + off, pitch,
+                  pitch);
+  }
+  __bang_eq(d2, dst, d2, total);
+  __bang_abs(nrem, (float *)a, total);
+  __bang_lt_scalar(q_hi, nrem, max_a, total);
+  __bang_ge_scalar(q0, nrem, min_a, total);
+  __bang_eq_scalar(nrem, nrem, 0.0f, total);
+  __bang_fusion(FUSION_FAA, q0, q0, nrem, q_hi, total, total);
+  __bang_add(d2, d2, q0, total);
+  __bang_eq_scalar(d2, d2, 3.0f, total);
+  unsigned good = __bang_count(d2, total);
+  if (good == (unsigned)total)
+    return;
+
+  unsigned bad = (unsigned)total - good;
+  if (bad <= 16) {
+    __bang_eq_scalar(d2, d2, 0.0f, total);
+    __sync_compute();
+    for (unsigned k = 0; k < bad; ++k) {
+      unsigned idx = __bang_findfirst1(d2, total);
+      int h = (int)(idx / (unsigned)pitch);
+      ((volatile float *)dst)[idx] =
+          __cn_scalar_div_f32_rn(a[idx], b_rows[h]);
+      ((volatile float *)d2)[idx] = 0.0f;
+      __sync_compute();
+    }
+    return;
+  }
+  __sync_compute();
+  for (int h = 0; h < members; ++h) {
+    float b = b_rows[h];
+    int off = h * pitch;
+    for (int i = 0; i < pitch; ++i)
+      if (((const volatile float *)(d2 + off))[i] == 0.0f)
+        dst[off + i] = __cn_scalar_div_f32_rn(a[off + i], b);
+  }
+}
+
+#undef BANG_TWODIFF_SE

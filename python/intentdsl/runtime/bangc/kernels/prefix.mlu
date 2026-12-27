@@ -1,0 +1,88 @@
+// The signed scalar predicate is first+column <= row+owner. The mask
+// selects bits, including those of signed zero and nonfinite values.
+template <int Rows, int Columns>
+__mlu_func__ void select_panel_prefix(float *output, const float *input,
+                                      float *scratch, long long row,
+                                      long long first, float fill) {
+  static_assert(Columns >= 64 && (Columns & (Columns - 1)) == 0,
+                "the row index needs a power-of-two pitch");
+  constexpr int count = Rows * Columns;
+  union { float value; unsigned bits; } pad;
+  pad.value = fill;
+  // Form signed-order keys as a biased high word and an unsigned low word.
+  // This also handles carries at bit 32 and modular wrap at the sign bit.
+  unsigned rl = unsigned(row), cl = unsigned(first);
+  unsigned rh = unsigned((unsigned long long)row >> 32) ^ 0x80000000u;
+  unsigned ch = unsigned((unsigned long long)first >> 32) ^ 0x80000000u;
+  if ((rh == 0xffffffffu && rl > 0xffffffffu - (Rows - 1)) ||
+      (ch == 0xffffffffu && cl > 0xffffffffu - (Columns - 1))) {
+    auto *dst = reinterpret_cast<volatile unsigned *>(output);
+    auto *src = reinterpret_cast<const volatile unsigned *>(input);
+    for (int i = 0; i < count; ++i) {
+      unsigned r = rl + i / Columns, c = cl + i % Columns;
+      unsigned rhi = rh + (r < rl), chi = ch + (c < cl);
+      bool keep = chi == rhi ? c <= r : chi < rhi;
+      dst[i] = keep ? src[i] : pad.bits;
+    }
+    return;
+  }
+  bool right = rh == ch ? rl >= cl : rh > ch;
+  unsigned near = right ? cl : rl, far = right ? rl : cl;
+  unsigned hi = (right ? rh - ch : ch - rh) - (far < near);
+  unsigned distance = far - near;
+  if (right && (hi || distance >= Columns - 1)) {
+    if (output != input)
+      __memcpy(output, input, count * sizeof(float), NRAM2NRAM);
+    return;
+  }
+  if (!right && (hi || distance >= Rows)) {
+    __bang_write_value(reinterpret_cast<unsigned *>(output), count, pad.bits);
+    return;
+  }
+  int delta = right ? int(distance) : -int(distance);
+  auto *mask = reinterpret_cast<int *>(scratch);
+  // Row r selects column c iff c <= delta + r. Copy from a step
+  // function with its transition at span, moving the source back one
+  // word per row. The two early exits imply 1-Rows <= delta <= Columns-2,
+  // so every source window lies within [0, 2*span). Use only the
+  // existing mask scratch and a disjoint destination as temporary bits.
+  constexpr int span = ((Rows + Columns + 63) / 64) * 64;
+  if (output != input && 2 * span <= count) {
+    auto *pattern = reinterpret_cast<unsigned *>(scratch);
+    __bang_write_value(pattern, span, 0xffffffffu);
+    __bang_write_value(pattern + span, span, 0u);
+    __sync_compute();
+    mask = reinterpret_cast<int *>(output);
+    __memcpy(mask, pattern + (span - 1 - delta), Columns * 4,
+             NRAM2NRAM, Columns * 4, -4, Rows - 1);
+    __sync_move();
+  } else {
+    int lanes = __vv_get_length() / sizeof(int);
+    asm volatile("vv.begin;" ::: "memory");
+    for (int start = 0; start < count; start += lanes) {
+      vv_int32 i, r, c, bits;
+      __vv_index(i, start, 1);
+      __vv_sra(r, i, __builtin_ctz(Columns));
+      __vv_and(c, i, Columns - 1);
+      __vv_add(r, r, delta);
+      __vv_ge(bits, r, c);
+      __vv_mul(bits, bits, -1);
+      if (count - start >= lanes)
+        __vv_store(mask + start, bits);
+      else
+        __vv_store(mask + start, bits, count - start);
+    }
+    asm volatile("vv.end;" ::: "memory");
+    __sync_compute();
+  }
+  __sync_compute();
+  if (!pad.bits) {
+    __bang_band(reinterpret_cast<unsigned *>(output),
+                reinterpret_cast<const unsigned *>(input),
+                reinterpret_cast<const unsigned *>(mask), count);
+  } else {
+    asm volatile("fuse.nram.u32 [%[out]], %[count], [%[in]], .xor(%[pad]), .and([%[bits]]), .xor(%[pad]);"
+                 :: [out] "r"(output), [count] "r"(count), [in] "r"(input),
+                    [bits] "r"(mask), [pad] "r"(pad.bits) : "memory");
+  }
+}

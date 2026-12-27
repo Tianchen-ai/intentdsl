@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+// The launch queue serializes this join after every producer. The extent
+// is the number of active workers, including those with a short final job.
+__mlu_global__ void join_terms(float *out, const float *terms, int n) {
+    float sum = 0.0f;
+    for (int i = 0; i < n; ++i)
+        sum += terms[i];
+    out[0] = sum;
+}

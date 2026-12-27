@@ -1,0 +1,74 @@
+#include "intentdsl/levels/execution/block/ir/OwnerChoice.h"
+#include "intentdsl/levels/execution/block/ir/FoldAnalysis.h"
+#include "intentdsl/levels/execution/block/ir/SharedReads.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+using namespace mlir;
+using namespace intentdsl::compiler;
+using intentdsl::iblock::OwnerChoiceAttr;
+using intentdsl::iblock::OwnerMode;
+
+namespace intentdsl::block_pipeline {
+void registerMixedOwners(Pipeline &u) {
+  Strategy s;
+  s.name = "mixed-owner-reads";
+  s.family = u.qualify("ordered-owners");
+  s.enumerate = [](Operation *o, const TargetProfile &p, AnalysisManager &)
+      -> llvm::Expected<std::vector<StructuralCandidate>> {
+    std::vector<StructuralCandidate> candidates;
+    Builder b(o->getContext());
+    if (auto tiles = o->getAttrOfType<ArrayAttr>("block.paired_tiles"))
+      for (auto attr : tiles) {
+        auto tile = dyn_cast<DenseI64ArrayAttr>(attr);
+        if (!tile || tile.size() != 3)
+          return llvm::createStringError("invalid paired fold tile");
+        auto rows = tile[0], span = tile[1], axis = tile[2];
+        auto d = OwnerChoiceAttr::get(
+            b.getContext(), OwnerMode::MatrixFold, b.getI64IntegerAttr(rows),
+            {}, b.getI64IntegerAttr(axis), b.getI64IntegerAttr(span), {}, {});
+        candidates.push_back(
+            {"pair-" + std::to_string(rows) + "x" + std::to_string(span),
+             "fold-matrix-issue", d, {"disjoint-owners"}});
+      }
+    for (int span : {16, 32, 64, 128, 256, 512, 1024, 2048, 4096})
+      if (intentdsl::block::hasParallelFold(o, p, span)) {
+        auto d = OwnerChoiceAttr::get(
+            b.getContext(), OwnerMode::Token, b.getI64IntegerAttr(1),
+            {}, {}, b.getI64IntegerAttr(span), {}, {});
+        candidates.push_back({"tokens-" + std::to_string(span),
+                              "parallel-fold-contributions",
+                              d,
+                              {"disjoint-owners"}});
+      }
+    auto facts = p.services.get<intentdsl::CallFacts>();
+    auto reads = intentdsl::block::sharedReads(o, *facts);
+    if (!reads)
+      return candidates;
+    // A dot reduction and a carried member accumulator consume the same
+    // projected input region. Both must use one owner map.
+    bool dot = false, vectorCarry = false;
+    o->walk([&](Operation *inst) {
+      if (inst->getName().stripDialect() == "lane_sum")
+        dot |= bool(inst->getOperand(0).getDefiningOp<arith::MulFOp>());
+      if (auto loop = dyn_cast<scf::ForOp>(inst))
+        vectorCarry |= llvm::any_of(loop.getInitArgs(), [](Value v) {
+          return isa<RankedTensorType>(v.getType());
+        });
+    });
+    if (!dot || !vectorCarry)
+      return candidates;
+    for (int w = 2; w <= 32; w *= 2) {
+      auto d = OwnerChoiceAttr::get(
+          b.getContext(), OwnerMode::Shared, b.getI64IntegerAttr(w),
+          {}, b.getI64IntegerAttr(reads->axis), {}, {}, {});
+      if (intentdsl::block::legalSharedReads(o, p, d))
+        candidates.push_back({"shared-" + std::to_string(w),
+                              "shared-owner-reads",
+                              d,
+                              {"disjoint-owners"}});
+    }
+    return candidates;
+  };
+  u.strategies.push_back(std::move(s));
+}
+} // namespace intentdsl::block_pipeline

@@ -1,0 +1,110 @@
+#include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
+#include "Printer.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
+#include "llvm/Support/JSON.h"
+
+namespace intentdsl::mojo_pipeline {
+TerminalPrinter mojoTerminalPrinter() {
+  TerminalPrinter p;
+  intentdsl::cpu::registerHostCalls(p);
+  p.forbidCodeStringAttrs = true;
+  auto &rules = p.operations;
+
+  const std::initializer_list<StringRef> denormalModes = {
+      "ieee", "preserve-sign", "positive-zero"};
+  p.allowEnumStringAttr(MojoMatrixProgram::getOperationName(), "denormal-fp-math",
+                        denormalModes);
+  p.allowEnumStringAttr(MojoBf16Dot::getOperationName(), "denormal-fp-math",
+                        denormalModes);
+  for (StringRef arithOp :
+       {arith::AddFOp::getOperationName(), arith::SubFOp::getOperationName(), arith::MulFOp::getOperationName(), arith::DivFOp::getOperationName(), arith::NegFOp::getOperationName(),
+        arith::MaximumFOp::getOperationName(), arith::MinimumFOp::getOperationName(), arith::MaxNumFOp::getOperationName(), arith::MinNumFOp::getOperationName(),
+        arith::ExtFOp::getOperationName(), arith::TruncFOp::getOperationName(), math::FmaOp::getOperationName(), math::ExpOp::getOperationName(), math::Exp2Op::getOperationName(),
+        math::LogOp::getOperationName(), math::SqrtOp::getOperationName(), math::RsqrtOp::getOperationName(), MojoExpU10::getOperationName(), MojoExp2U10::getOperationName()})
+    p.allowEnumStringAttr(arithOp, "denormal-fp-math", denormalModes);
+  p.allowEnumStringAttr(math::AbsFOp::getOperationName(), "denormal-fp-math", denormalModes);
+  p.allowEnumStringAttr(math::RoundEvenOp::getOperationName(), "denormal-fp-math", denormalModes);
+  p.allowEnumStringAttr(MojoHorizontalReduce::getOperationName(), "kind",
+                        {"add", "mul", "and", "or", "min", "max"});
+
+  p.allowEnumStringAttr(MojoVnniDot4::getOperationName(), "rhs_packing",
+                        {"signed-dot4-panels"});
+  p.allowEnumStringAttr(MojoStackAlloc::getOperationName(), "role",
+                        {"score_cache", "score_window", "window_addrs", "packed_queries"});
+  p.allowEnumStringAttr(MojoSimdCmpI::getOperationName(), "pred",
+                        {"eq", "ne", "lt", "le", "gt", "ge"});
+
+  const std::initializer_list<StringRef> atomicKinds = {
+      "load", "store", "add", "sub", "exchange", "min",
+      "max",  "and",   "or",  "xor", "compare_exchange"};
+  const std::initializer_list<StringRef> atomicOrderings = {
+      "relaxed", "release", "acquire", "acq_rel", "seq_cst"};
+  p.allowEnumStringAttr(MojoScalarAtomic::getOperationName(), "kind", atomicKinds);
+  p.allowEnumStringAttr(MojoScalarAtomic::getOperationName(), "ordering", atomicOrderings);
+  p.allowEnumStringAttr(MojoCHostFn::getOperationName(), "atomic_kinds", atomicKinds);
+  p.allowEnumStringAttr(MojoCHostFn::getOperationName(), "atomic_orderings",
+                        atomicOrderings);
+
+  p.allowEnumStringAttr(MojoHostOmpFor::getOperationName(), "schedule",
+                        {"static", "dynamic"});
+  p.allowEnumStringAttr(MojoHostFn::getOperationName(), "quant_formats", {"mxfp4"});
+  p.allowEnumStringAttr(MojoHostAlloc::getOperationName(), "placement",
+                        {"tls"});
+
+  rules[ModuleOp::getOperationName().str()] = PrintRule::format("");
+  rules[func::FuncOp::getOperationName().str()] = PrintRule::format("");
+  rules[func::ReturnOp::getOperationName().str()] = PrintRule::format("");
+  rules[MojoEnd::getOperationName().str()] = PrintRule::format("");
+
+  auto twoFileProgram = PrintRule::local(
+      [](const LocalOpView &, PrintPoint at, PrintContext &c) -> llvm::Error {
+        if (at == PrintPoint::BeginRegion) {
+          c.file = c.region == 0 ? "row.mojo" : "entry.c";
+          c.indent = 0;
+        }
+        return llvm::Error::success();
+      });
+  rules[MojoMatrixProgram::getOperationName().str()] = twoFileProgram;
+  rules[MojoOrderedProgram::getOperationName().str()] = twoFileProgram;
+
+  addEnterRule(p, MojoRuntimeSource::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               auto key =
+                   view.attrOfType<FlatSymbolRefAttr>("implementation").getValue();
+               auto src = c.source(key);
+               if (!src)
+                 return src.takeError();
+               c.line(*src);
+               return llvm::Error::success();
+             });
+
+  addVectorRules(p);
+  addScalarRules(p);
+  addPanelRules(p);
+  addHostRules(p);
+  addOrderedRules(p);
+
+  p.package = [](DictionaryAttr attrs,
+                 const std::map<std::string, std::string> &files,
+                 llvm::raw_pwrite_stream &out) -> llvm::Error {
+    auto pkgAttr = attrs.getAs<StringAttr>("mojo_row.package");
+    if (!pkgAttr)
+      return llvm::createStringError("missing mojo_row.package attribute");
+    auto parsed = llvm::json::parse(pkgAttr.getValue());
+    if (!parsed)
+      return parsed.takeError();
+    auto *obj = parsed->getAsObject();
+    std::string support;
+    for (auto &[name, content] : files)
+      if (llvm::StringRef(name).starts_with("support/"))
+        support += content + "\n";
+    (*obj)["source"] = support + files.at("row.mojo");
+    (*obj)["host"] = files.at("entry.c");
+    out << llvm::json::Value(std::move(*obj));
+    return llvm::Error::success();
+  };
+
+  intentdsl::kir::registerElementwisePrinter(p, intentdsl::kir::MathTarget::Mojo);
+  return p;
+}
+} // namespace intentdsl::mojo_pipeline
