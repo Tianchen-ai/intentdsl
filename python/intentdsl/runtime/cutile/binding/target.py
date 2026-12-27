@@ -6,8 +6,6 @@ from math import prod
 import os
 from pathlib import Path
 import shutil
-import torch
-from intentdsl.runtime.cutile.launch.call import Artifact
 
 
 @lru_cache(maxsize=4)
@@ -37,6 +35,8 @@ class Target:
     def profile(self, device, buffers):
         if getattr(device, "type", None) != "cuda":
             raise ValueError("cuTile requires local CUDA arrays")
+        import torch
+
         limit = (1 << 31) - 1
         narrow = True
         tensor_map = True
@@ -62,6 +62,8 @@ class Target:
         return device, 32 if narrow else 64, tensor_map
 
     def options(self, key):
+        import torch
+
         device, bits, tensor_map = key
         arch = torch.cuda.get_device_capability(device)
         p = torch.cuda.get_device_properties(device)
@@ -83,4 +85,6 @@ class Target:
         return _cutile_provenance(os.environ.get("CUDACXX", ""))
 
     def materialize(self, data):
+        from intentdsl.runtime.cutile.launch.call import Artifact
+
         return Artifact(data)

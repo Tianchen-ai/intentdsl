@@ -40,6 +40,7 @@ import torch
 import intentdsl as I
 from intentdsl.examples.linalg.projections import filter_bank
 
+torch.backends.cudnn.allow_tf32 = False
 x = torch.randn(2, 16, 1024, device="cuda")
 w = torch.randn(32, 16, 5, device="cuda")
 run = I.jit(filter_bank, backend="triton", tuning={"budget": 4})
@@ -58,10 +59,23 @@ torch.testing.assert_close(y, torch.nn.functional.conv1d(x, w, padding=2),
 | 使用目标工具链运行 | [构建和回放](docs/artifact.md) · `intentdsl doctor` |
 | 接入只读语言手册 | `python -m pip install 'intentdsl[manual]'` · `intentdsl-manual` |
 
+## 同一份算法，五个目标
+
+在源码仓库根目录运行两条命令即可观察区间概率如何从算法落到五种目标语言。只需安装编译器，生成代码过程无需设备。
+
+```sh
+python examples/check_summary.py
+python examples/trace_fold.py --emit build/attention
+```
+
+[算法、状态与类型](docs/language.zh-CN.md) · [三个输出版本的编译过程](examples/trace_fold.py) · [真机数值检查](docs/trace_attention.py)
+
 ## 同一份程序在不同硬件上的表现
 
-五个程序分别使用逻辑窗口或矩阵乘。每格为规则尺寸和带尾部尺寸相对 PyTorch 加速比的几何平均，末列为该目标全部十项的几何平均。数值对应这组实验及其输入规模。
+每个子图比较五个算子在两种尺寸下相对 PyTorch 的加速比。实心柱表示规则尺寸，斜线柱表示带尾部尺寸。GM 是该设备和目标语言上全部十项加速比的几何平均。
 
 ![窗口与矩阵乘实验](docs/assets/transfer.png)
 
-[分组数据](docs/assets/transfer.csv) · [GPU 结果](docs/assets/gpu.png) · [源码导读](docs/build-map.md) · [Apache 2.0](LICENSE) · [第三方声明](NOTICE)
+Filter 和 Image 分别为一维滤波和二维图像特征计算。Gram、Cross 和 Energy 对应 Gram 残差、交叉乘积残差及投影后每行的平方范数。两种形状复用相同的算法定义。
+
+[输入形状和计时](docs/assets/windows.csv) · [分组数据](docs/assets/transfer.csv) · [Triton 来源的 GPU 算子](docs/assets/gpu.png) · [源码导读](docs/build-map.md) · [Apache 2.0](LICENSE) · [第三方声明](NOTICE)

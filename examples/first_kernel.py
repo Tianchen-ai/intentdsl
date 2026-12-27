@@ -1,4 +1,3 @@
-import torch
 import intentdsl as I
 
 
@@ -16,6 +15,8 @@ def softmax(x: I.In[I.f16, ("M", "N")], out: I.Out[I.f16, ("M", "N")]):
 
 
 if __name__ == "__main__":
+    import torch
+
     x = torch.randn(64, 1024, dtype=torch.float16, device="cuda")
     y = I.jit(softmax, backend="triton").run(x)
     torch.testing.assert_close(y, torch.softmax(x.float(), dim=-1).half())

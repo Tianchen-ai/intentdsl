@@ -41,6 +41,8 @@ def center(x: I.In[I.f32, ("M", "N")], y: I.Out[I.f32, ("M", "N")]):
 
 `I.Out` is write-only. Use `I.InOut` when earlier values matter. A kernel publishes results by writing its output views. Extract expressions with `@I.fn` and compose calls with `@I.program`. Use `I.require` for input constraints. A shape check cannot establish the associativity of a user function.
 
+A leading shape pack and an element parameter support more general bindings. For example, `I.In[T, ("*B", "N")]` allows any leading batch tuple, including an empty tuple. Each binding has a concrete rank. See [types, effects and the worked fold](language.md).
+
 ## 03  Choose the traversal
 
 | Form | Author commitment and consequence |
@@ -58,10 +60,12 @@ For a noncommutative merge, grouping (a,b) and (c,d) preserves order. Grouping (
 Compare [statistics](../examples/attention/statistics.py) and [interval mass](../examples/attention/interval_mass.py). For scores with maximum m, every active member contributes exp(score − m) to the denominator. Only members in [lo, hi) contribute to the new numerator. If 257 members have equal scores, [47, 138) should return 91/257. A result of one points to an incorrectly restricted denominator.
 
 ```sh
+python examples/check_summary.py
+python examples/trace_fold.py --emit run/source
 python docs/trace_attention.py --target triton --emit run/attention
 ```
 
-Use a host with the chosen runtime. The script compares one, four and five outputs with an independent calculation. Inspect the saved IR and target source for the query tile, K/V traversal, causal bound and publication of each output.
+Only the last command requires the target runtime. The script compares one, four and five outputs with an independent calculation. Inspect the saved IR and target source for the query tile, K/V traversal, causal bound and publication of each output.
 
 ![Three execution models](assets/execution.png)
 

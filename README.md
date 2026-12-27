@@ -40,6 +40,7 @@ import torch
 import intentdsl as I
 from intentdsl.examples.linalg.projections import filter_bank
 
+torch.backends.cudnn.allow_tf32 = False
 x = torch.randn(2, 16, 1024, device="cuda")
 w = torch.randn(32, 16, 5, device="cuda")
 run = I.jit(filter_bank, backend="triton", tuning={"budget": 4})
@@ -58,10 +59,23 @@ torch.testing.assert_close(y, torch.nn.functional.conv1d(x, w, padding=2),
 | Run with a target toolchain | [Build and replay](docs/artifact.md) · `intentdsl doctor` |
 | Connect a read-only language manual | `python -m pip install 'intentdsl[manual]'` · `intentdsl-manual` |
 
+## From one algorithm to five target programs
+
+From a checkout, inspect an online fold without a GPU or target SDK. Add a probability statistic, compare the IR for one, four and five outputs, and inspect the emitted programs.
+
+```sh
+python examples/check_summary.py
+python examples/trace_fold.py --emit build/attention
+```
+
+[Language and state](docs/language.md) · [Trace the compiler](examples/trace_fold.py) · [Check on hardware](docs/trace_attention.py)
+
 ## What transfers across hardware?
 
-Five programs use logical windows or matrix products. Each cell compares the generated operator with PyTorch on two shapes. The last column is the geometric mean of all ten ratios per target. The measurements describe this study and its input sizes.
+Each panel pairs the same five operators with PyTorch on two input sizes. Solid bars use regular shapes, hatched bars include tails. GM is the geometric mean of all ten reference/generated time ratios on the indicated device and target.
 
 ![Window and product transfer](docs/assets/transfer.png)
 
-[Group data](docs/assets/transfer.csv) · [GPU study](docs/assets/gpu.png) · [Source map](docs/build-map.md) · [Apache 2.0](LICENSE) · [Acknowledgements](NOTICE)
+Filter and Image use one- and two-dimensional windows. Gram, Cross and Energy compute a Gram residual, a cross-product residual and the squared length of each projected row. The regular and tail cases use the same algorithm definitions.
+
+[Input shapes and measurements](docs/assets/windows.csv) · [Group data](docs/assets/transfer.csv) · [Triton-source kernels](docs/assets/gpu.png) · [Source map](docs/build-map.md) · [Apache 2.0](LICENSE) · [Acknowledgements](NOTICE)

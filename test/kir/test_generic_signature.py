@@ -212,7 +212,8 @@ def test_same_jit_accepts_different_dtypes_and_batch_strides(backend):
         torch.testing.assert_close(y, torch.maximum(x, torch.zeros_like(x)), rtol=0, atol=0)
 
 
-def test_partial_outputs_bind_device_shape_and_dtype_before_allocation():
+@pytest.mark.parametrize("backend", ["triton", "cutile", "bangc", "mojo", "rvv"])
+def test_partial_outputs_bind_device_shape_and_dtype_before_allocation(backend):
     import numpy as np
     from intentdsl.runtime.kir.binding.views import Signature
 
@@ -221,7 +222,7 @@ def test_partial_outputs_bind_device_shape_and_dtype_before_allocation():
         a[:] = x[:]
         b[:] = -x[:]
 
-    op = I.jit(pair, backend="triton")
+    op = I.jit(pair, backend=backend)
     x = np.arange(13, dtype=np.float32)
     b = np.empty_like(x)
     assert op.bound_signature((x,), (None, b)) == op.bound_signature((x,))

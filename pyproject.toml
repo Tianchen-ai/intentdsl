@@ -32,8 +32,7 @@ intentdsl-manual = "intentdsl.manual:main"
 
 [tool.scikit-build]
 cmake.version = ">=3.22"
-sdist.include = ["examples/**", "python/**", "levels/**", "exits/**", "include/**", "lib/**", "cmake/**", "CMakeLists.txt", "NOTICE", "LICENSE", "PYPI.md"]
-sdist.exclude = ["site/**", "images/**", "docs/*.pdf", ".github/**", "dist/**", "build/**"]
+sdist.exclude = ["**/__pycache__/**", "**/*.py[cod]", "site/**", "images/**", "docs/*.pdf", ".github/**", "dist/**", "build/**"]
 wheel.packages = ["python/intentdsl", "examples"]
 wheel.py-api = "py3"
 

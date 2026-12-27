@@ -152,7 +152,7 @@ void bind(Pipeline &u) {
       "cnnlStrideBatchMatMul_v3, BF16 inputs and FP32 "
       "accumulation. "
       "MLU370: 256 products 2^-127 * 2^119 and 2^-100 * 2^-33 both give zero "
-      "(IEEE: 1 and 2^-125); v0.6-semantics.md, MLU BF16 dot.");
+      "(IEEE results of 1 and 2^-125 in the two BF16 dot-product tests).");
   intentdsl::kir::registerDotSemantics(
       u, "bangc", "f16", "torch.bmm on MLU370", "ieee",
       "torch.bmm -> torch_mlu::ops::cnnl_baddbmm_out_internal -> "

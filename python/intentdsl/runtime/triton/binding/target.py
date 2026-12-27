@@ -4,7 +4,6 @@ from intentdsl.runtime.kir.binding.provenance import command_info, dist_info
 from functools import lru_cache
 import os
 from pathlib import Path
-import torch
 
 
 @lru_cache(maxsize=1)
@@ -63,6 +62,8 @@ class Target:
     def profile(self, device, buffers):
         if getattr(device, "type", None) != "cuda":
             raise ValueError("Triton requires local CUDA buffers")
+        import torch
+
         tensor_map = True
         seen_ptrs = set()
         for view in buffers:
@@ -76,6 +77,8 @@ class Target:
         return device, tensor_map
 
     def options(self, key):
+        import torch
+
         if isinstance(key, tuple):
             device, tensor_map = key
         else:

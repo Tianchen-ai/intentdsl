@@ -2,10 +2,12 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Handbook](../docs/README.md) · [Home](../README.md)
 
-Start from the repository root after installing IntentDSL. The first command needs no device. The next two require CUDA with Triton and a CPU with Mojo, respectively.
+Start from the repository root after installing IntentDSL. The first three commands need no device. The last two require CUDA with Triton and a CPU with Mojo, respectively.
 
 ```sh
 python examples/inspect_algorithm.py --output gram.mlir
+python examples/check_summary.py
+python examples/trace_fold.py --emit build/attention
 python examples/first_kernel.py
 python examples/weighted_loss.py --target mojo --weighted --emit run/weighted
 ```

@@ -27,7 +27,14 @@ value at the point of the read, including across subsequent stores.
 
 ## types
 
-`I.cast` `I.index` `I.inf` `I.bitcast`
+`I.cast` `I.index` `I.inf` `I.bitcast` `I.DType`
+
+Use `T = I.DType("T", floating=True)` to share a floating element type.
+A view `I.In[T, ("*B", "N")]` matches a leading tuple of batch extents
+followed by one axis of length N. The tuple can be empty. A second view
+using the same T, *B or N must agree on the corresponding binding. Only
+one leading pack is allowed. The bound kernel has a concrete rank and
+dtype. Keeping the rank fixed and varying N is a different use case.
 
 Use `I.f32(0.5)` or `I.i64(3)` for typed literals and `I.cast(x, I.f32)` for
 a conversion. Coordinates use `I.index`. Widen low-precision terms before
@@ -100,6 +107,11 @@ A region fold combines adjacent segment summaries in order unless a separate
 proof permits permutation. A region scan applies the transformation to the
 incoming state and emits each segment in sequence. The author supplies
 the summary, combine rule, identity and any required apply and emit functions.
+
+For a fold, check the identity on both sides and compare a whole-region
+summary against every split of a short input. For a scan, also check each
+emitted prefix with a nonzero incoming state. An associative merge can still
+depend on its operand order. Type checking alone cannot prove these laws.
 
 ## loops
 

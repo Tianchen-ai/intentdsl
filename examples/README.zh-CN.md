@@ -2,10 +2,12 @@
 
 [English](README.md) · **简体中文** · [手册](../docs/README.zh-CN.md) · [主页](../README.zh-CN.md)
 
-安装 IntentDSL 后，从仓库根目录开始。第一条命令无需设备，后两条分别需要 CUDA 与 Triton、配有 Mojo 的 CPU。
+安装 IntentDSL 后，从仓库根目录开始。前三条命令无需设备，后两条分别需要 CUDA 与 Triton、配有 Mojo 的 CPU。
 
 ```sh
 python examples/inspect_algorithm.py --output gram.mlir
+python examples/check_summary.py
+python examples/trace_fold.py --emit build/attention
 python examples/first_kernel.py
 python examples/weighted_loss.py --target mojo --weighted --emit run/weighted
 ```

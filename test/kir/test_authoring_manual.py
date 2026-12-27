@@ -17,6 +17,8 @@ def test_reference_resolves_the_public_surface():
     assert "windows" in manual.search("padding")
     assert "Unknown symbol" in manual.api("I.nonexistent")
     assert "region_scan" in manual.chapter("collectives")
+    assert "leading tuple" in manual.api("I.DType")
+    assert "nonzero incoming state" in manual.api("I.region_scan")
     assert set(symbols.values()) <= chapters.keys()
 
 

@@ -6,8 +6,6 @@ from math import prod
 import ctypes as C
 from functools import lru_cache
 import os
-import torch
-from intentdsl.runtime.bangc.launch.call import Artifact
 
 
 @lru_cache(maxsize=None)
@@ -94,6 +92,8 @@ class Target:
     submit = staticmethod(submit)
 
     def profile(self, device, buffers):
+        import torch
+
         if not hasattr(torch, "mlu"):
             try:
                 import torch_mlu
@@ -106,6 +106,8 @@ class Target:
         return device
 
     def unsupported_view(self, device, buffers):
+        import torch
+
         if any(isinstance(value, torch.Tensor) and value.dtype == torch.float64
                for value in buffers):
             index = device.index if device.index is not None else torch.mlu.current_device()
@@ -128,4 +130,6 @@ class Target:
         return out
 
     def materialize(self, data):
+        from intentdsl.runtime.bangc.launch.call import Artifact
+
         return Artifact(data)

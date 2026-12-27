@@ -41,6 +41,8 @@ def center(x: I.In[I.f32, ("M", "N")], y: I.Out[I.f32, ("M", "N")]):
 
 `I.Out` 只写。更新时若要读旧值，使用 `I.InOut`。内核通过写输出视图发布结果。可用 `@I.fn` 提取表达式，用 `@I.program` 组合调用，用 `I.require` 声明输入约束。形状检查无法证明任意函数的结合律。
 
+还可以为输入和输出共用一个受约束的类型参数 T。`I.In[T, ("*B", "N")]` 的前导维度可为空，也可以是一个批次元组。绑定后得到具体的秩。见[语言规则和可运行推导](language.zh-CN.md)。
+
 ## 03  选择遍历语义
 
 | 形式 | 作者承诺与编译器权限 |
@@ -58,10 +60,12 @@ def center(x: I.In[I.f32, ("M", "N")], y: I.Out[I.f32, ("M", "N")]):
 对照[统计程序](../examples/attention/statistics.py)与[区间概率程序](../examples/attention/interval_mass.py)。设峰值为 m，所有有效位置的 exp(score − m) 都应加入分母。只有 [lo, hi) 内的项进入新增分子。257 个等分数位置上，[47, 138) 应得到 91/257。若得到 1，先检查分母是否也被掩码过滤。
 
 ```sh
+python examples/check_summary.py
+python examples/trace_fold.py --emit run/source
 python docs/trace_attention.py --target triton --emit run/attention
 ```
 
-在具备对应运行时的主机上执行。脚本将一项、四项和五项输出分别与独立计算比较。在导出的 IR 和目标源码中查看查询块、K/V 遍历、因果边界和每个输出的写回。
+只有最后一条命令需要对应的设备和运行时。脚本将一项、四项和五项输出分别与独立计算比较。在导出的 IR 和目标源码中查看查询块、K/V 遍历、因果边界和每个输出的写回。
 
 ![三种执行模型](assets/execution.png)
 
