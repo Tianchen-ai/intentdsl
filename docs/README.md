@@ -98,7 +98,14 @@ Use `tuning=False` for the model alone or `tuning={"candidates": [pair]}` for a 
 First inspect the shape and type, then a minimal reference result, then emitted code. In a weighted Gram loss, sharing the symmetric score is legal. Doubling a single triangular loss changes the result if either weight or target is asymmetric. [Run both schedules](../examples/weighted_loss.py) before inspecting their cost.
 
 ```sh
-python examples/weighted_loss.py --target mojo --weighted --emit run/weighted
+INTENT_CPU_THREADS=8 OMP_NUM_THREADS=8 python examples/weighted_loss.py --target mojo --weighted --emit run/weighted
+```
+
+The worker budget affects the row panel height. Compare `full.mlir` and `paired.mlir` in `run/weighted/`. On the eight-worker Xeon, the second file alone contains `cpu.symmetric_product`. A panel too short to fill a vector can give the same code for both settings. Each setting still has to agree with the full FP64 expression.
+
+### Consult the manual from an editor
+
+```sh
 python -m pip install 'intentdsl[manual]'
 ```
 

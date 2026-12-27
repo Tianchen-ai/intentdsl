@@ -9,8 +9,10 @@ python examples/inspect_algorithm.py --output gram.mlir
 python examples/check_summary.py
 python examples/trace_fold.py --emit build/attention
 python examples/first_kernel.py
-python examples/weighted_loss.py --target mojo --weighted --emit run/weighted
+INTENT_CPU_THREADS=8 OMP_NUM_THREADS=8 python examples/weighted_loss.py --target mojo --weighted --emit run/weighted
 ```
+
+最后一条命令输出两种调度的 MLIR 和 Mojo 源码。先比较 `full.mlir` 与 `paired.mlir`，通过 `cpu.symmetric_product` 判断是否真正复用了对称乘积。
 
 [RMSNorm 完整示例](demo/rmsnorm_demo.py)使用 `--emit build/rmsnorm` 写出五种目标源码。加上 `--run mojo` 可在有 Mojo 的机器上逐元素验数。也可选择 `triton`、`cutile`、`rvv` 或 `bangc` 并配置对应的运行环境。
 

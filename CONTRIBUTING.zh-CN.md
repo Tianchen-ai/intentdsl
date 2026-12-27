@@ -24,7 +24,13 @@ python -m pytest -q test/kir/test_generic_signature.py test/kir/test_fold_tutori
 python agent/check_manual.py
 ```
 
-运行设备相关测试前先执行 `intentdsl doctor --backend mojo` 或换用所需目标。缺少目标硬件或依赖会跳过部分测试，输出中会分别显示。
+在没有 GPU 或 RISC-V 开发板的机器上，可以从仓库根目录检查各目标的生成代码。
+
+```sh
+python -m pytest -q -rs test/kir/test_exit_fastpaths.py
+```
+
+这里检查 RVV 向量化与别名、Mojo 向量指令及 BANG C 舍入。RVV 数值测试另需原生开发板和 PyTorch。运行设备相关测试前先执行 `intentdsl doctor --backend mojo` 或换用所需目标。缺少目标硬件或依赖时，测试输出会单独列出跳过项。
 
 ## 哪些工作放在评测仓
 

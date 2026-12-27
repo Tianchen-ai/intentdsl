@@ -9,8 +9,10 @@ python examples/inspect_algorithm.py --output gram.mlir
 python examples/check_summary.py
 python examples/trace_fold.py --emit build/attention
 python examples/first_kernel.py
-python examples/weighted_loss.py --target mojo --weighted --emit run/weighted
+INTENT_CPU_THREADS=8 OMP_NUM_THREADS=8 python examples/weighted_loss.py --target mojo --weighted --emit run/weighted
 ```
+
+The last command writes MLIR and Mojo source for both settings. Compare `full.mlir` and `paired.mlir` for the `cpu.symmetric_product` marker to see whether the compiler shared a product.
 
 The [RMSNorm example](demo/rmsnorm_demo.py) writes five programs with `--emit build/rmsnorm`. Add `--run mojo` to check every element on a host with Mojo. You can also select `triton`, `cutile`, `rvv` or `bangc` on an appropriate device.
 

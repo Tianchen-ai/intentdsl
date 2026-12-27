@@ -98,7 +98,14 @@ np.testing.assert_array_equal(fixed(x), call.result())
 依次检查形状与类型、最小参考输出和目标源码。以加权 Gram 损失为例，可以复用对称的分数。当权重或目标不对称时，直接把一侧三角形的损失翻倍会改变结果。先[比较两种执行方案](../examples/weighted_loss.py)，再考察性能。
 
 ```sh
-python examples/weighted_loss.py --target mojo --weighted --emit run/weighted
+INTENT_CPU_THREADS=8 OMP_NUM_THREADS=8 python examples/weighted_loss.py --target mojo --weighted --emit run/weighted
+```
+
+工作线程数会影响行面板高度。比较 `run/weighted/` 中的 `full.mlir` 和 `paired.mlir`。在八线程 Xeon 上，只有后者出现 `cpu.symmetric_product`。行面板短到装不满一个向量时，两种设置可能生成相同代码。两者都必须和完整的 FP64 表达式一致。
+
+### 在编辑器中查询手册
+
+```sh
 python -m pip install 'intentdsl[manual]'
 ```
 
