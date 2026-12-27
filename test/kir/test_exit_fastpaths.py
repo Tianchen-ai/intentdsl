@@ -11,10 +11,17 @@ import examples
 import intentdsl as I
 import pytest
 from rvv_support import require_rvv, vector_options
-import torch
 from intentdsl.native import Compiler
 from conftest import resolve_compiler_library
 from test_structured_ops_e2e import compile_package
+
+
+@pytest.fixture
+def rvv_torch(tmp_path, monkeypatch):
+    """Only native execution needs the board and a tensor runtime."""
+    require_rvv()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    return pytest.importorskip("torch")
 
 
 @I.kernel
@@ -72,7 +79,7 @@ def rotary_half_split(
             y[s, h, half : 2 * half] = I.cast(hi * c + lo * sn, I.bf16)
 
 
-def test_rvv_rvv_small_m_gemm_cost_model():
+def test_rvv_small_m_gemm_cost_model():
     """SG2044 RVV avoids full B-matrix heap packing at M=1 while keeping packed SIMD at M=128."""
     library = resolve_compiler_library()
     rvv_base = {
@@ -126,7 +133,6 @@ def test_rvv_rvv_small_m_gemm_cost_model():
 
 def test_rvv_attention_specialized_equal_dims_and_sliding_window(tmp_path, monkeypatch):
     """The CPU recurrence handles specialized extents and two-sided sliding windows."""
-    require_rvv()
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     library = resolve_compiler_library()
     rvv_opts = vector_options(workers=4)
@@ -157,7 +163,7 @@ def test_rvv_attention_specialized_equal_dims_and_sliding_window(tmp_path, monke
             ).decode()
         assert attn_ir.count("vector.reduction <add>") + attn_ir.count("cpu.score_product") == 1
 
-        # 2. Sliding-window attention IR contract + numerical verification (including zero-mass window=0).
+        # 2. Sliding-window attention needs both sides of the key interval.
         swa_args = [
             {"shape": [2, 32, 4096, 128], "strides": [16777216, 524288, 128, 1]},
             {"shape": [2, 8, 4096, 128], "strides": [4194304, 524288, 128, 1]},
@@ -176,6 +182,11 @@ def test_rvv_attention_specialized_equal_dims_and_sliding_window(tmp_path, monke
         assert swa_ir.count("vector.reduction <add>") + swa_ir.count("cpu.score_product") == 1
         assert "arith.cmpi sle" in swa_ir and "arith.cmpi sgt" in swa_ir
 
+
+def test_rvv_sliding_window_outputs(rvv_torch):
+    """Check a finite window and the empty-window identity on a native board."""
+    torch = rvv_torch
+    library = resolve_compiler_library()
     torch.manual_seed(0)
     q = torch.randn((1, 4, 64, 64), dtype=torch.float16)
     k = torch.randn((1, 2, 64, 64), dtype=torch.float16)
@@ -200,9 +211,9 @@ def test_rvv_attention_specialized_equal_dims_and_sliding_window(tmp_path, monke
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
-def test_rvv_rectangular_panel_row_order():
+def test_rvv_rectangular_panel_row_order(rvv_torch):
     """A one-key window selects a distinct value row, independently of the score scale."""
-    require_rvv()
+    torch = rvv_torch
     # Long enough to tile scores across columns. The value matrix is
     # deliberately asymmetric so a row/column exchange changes the answer.
     q = torch.zeros((1, 4, 64, 64), dtype=torch.float16)
@@ -241,8 +252,7 @@ def test_rvv_narrow_address_scope_and_overflow_guard():
 
 
 def test_rvv_flat_1d_elementwise_simd_fastpath(tmp_path, monkeypatch):
-    """RVV vectorizes flat 1D multi-output owner_space kernels with 4x unrolling and tail safety."""
-    require_rvv()
+    """Use vector code for independent outputs and preserve order under aliasing."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     library = resolve_compiler_library()
     rvv_opts = vector_options(workers=4)
@@ -267,7 +277,11 @@ def test_rvv_flat_1d_elementwise_simd_fastpath(tmp_path, monkeypatch):
             scalar = cc.compile(root, exit="rvv", through="cpu@vectorized", text=True)
         assert b"vector<8xf32>" not in scalar
 
-    # End-to-end execution with odd length N=147 (exercises 4x64, 1x16, and scalar tail).
+
+def test_rvv_adamw_odd_tail(rvv_torch):
+    """N=147 exercises full vector groups and a scalar tail."""
+    torch = rvv_torch
+    library = resolve_compiler_library()
     torch.manual_seed(7)
     n = 147
     g = torch.randn((n,), dtype=torch.float32)

@@ -24,7 +24,13 @@ python -m pytest -q test/kir/test_generic_signature.py test/kir/test_fold_tutori
 python agent/check_manual.py
 ```
 
-Use `intentdsl doctor --backend mojo` or the corresponding backend name before running device-dependent tests. Some checks skip when an optional SDK or device is unavailable. The test report lists these separately.
+To examine the target code on a host without a GPU or RISC-V board, run the following from the checkout root.
+
+```sh
+python -m pytest -q -rs test/kir/test_exit_fastpaths.py
+```
+
+The compiler checks include RVV vectorization and aliasing, Mojo instructions and BANG C rounding. The RVV numerical checks also need a native board and PyTorch. Use `intentdsl doctor --backend mojo` or the corresponding backend name before running device-dependent tests. The test report lists missing backends separately.
 
 ## Place each check with its owner
 
